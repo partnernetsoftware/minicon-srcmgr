@@ -24,6 +24,7 @@ use srcmgr_git::{
 use srcmgr_state::{TrustStore, default_root, fingerprint};
 
 mod args;
+mod control;
 mod text_file;
 mod window_backend;
 mod clone_cleanup;
@@ -68,6 +69,18 @@ enum Refusal {
     Failed(String),
 }
 
+fn observe(verb: args::ControlVerb) -> control::Observe {
+    use args::ControlVerb as V;
+    use control::Observe as O;
+    match verb {
+        V::Version => O::Version,
+        V::Capabilities => O::Capabilities,
+        V::ListRepositories => O::ListRepositories,
+        V::RepoSnapshot => O::RepoSnapshot,
+        V::Jobs => O::Jobs,
+    }
+}
+
 impl From<String> for Refusal {
     fn from(message: String) -> Self {
         Refusal::Failed(message)
@@ -105,6 +118,7 @@ fn run(arguments: Vec<OsString>) -> Result<(), Refusal> {
         Command::Log { skip, limit } => log_command(&options, skip, limit)?,
         Command::CheckIgnore { path } => check_ignore_command(&options, &path)?,
         Command::Config { action } => config_command(&options, action)?,
+        Command::Control { verb } => control::run(&options, observe(verb))?,
     }
     Ok(())
 }
@@ -568,7 +582,7 @@ fn canonical_worktree(path: &Path) -> Result<PathBuf, String> {
 /// goes through the trust gate in [`open_trusted`]. An ancestor is never
 /// *followed into* in the sense of trusting it; it is only where the candidate
 /// is looked for, which is where `git` would look.
-fn worktree_argument(options: &Options) -> Result<PathBuf, String> {
+pub(crate) fn worktree_argument(options: &Options) -> Result<PathBuf, String> {
     match &options.directory {
         // git accepts `-C ""` as "do not change directory".
         Some(path) if !path.as_os_str().is_empty() => return Ok(path.clone()),
@@ -595,12 +609,13 @@ fn trust_store(options: &Options) -> Result<(PathBuf, TrustStore), String> {
 }
 
 /// Everything a repository-touching command needs after the trust gate passed.
-struct Session {
-    installation: GitInstallation,
-    identity: RepositoryIdentity,
+/// Visible to `control`, which reuses the same gate and the same identity.
+pub(crate) struct Session {
+    pub(crate) installation: GitInstallation,
+    pub(crate) identity: RepositoryIdentity,
 }
 
-fn open_trusted(options: &Options, worktree: &Path) -> Result<Session, String> {
+pub(crate) fn open_trusted(options: &Options, worktree: &Path) -> Result<Session, String> {
     let worktree = canonical_worktree(worktree)?;
     let git_dir = git_dir_of(&worktree)?;
     let (_, store) = trust_store(options)?;
@@ -623,7 +638,7 @@ fn open_trusted(options: &Options, worktree: &Path) -> Result<Session, String> {
     Ok(Session { installation, identity })
 }
 
-fn selected_git(options: &Options) -> Result<PathBuf, String> {
+pub(crate) fn selected_git(options: &Options) -> Result<PathBuf, String> {
     if let Some(path) = &options.git { return Ok(path.clone()); }
     if let Some(path) = open_profile_store(options)?.git_executable().map_err(|e| e.to_string())? {
         return Ok(PathBuf::from(path.as_os_str()));
@@ -786,7 +801,7 @@ fn repository_key(worktree: &Path) -> Result<String, String> {
         .ok_or_else(|| "the repository path cannot be stored as UTF-8".to_owned())
 }
 
-fn open_profile_store(options: &Options) -> Result<srcmgr_state::ProfileStore, String> {
+pub(crate) fn open_profile_store(options: &Options) -> Result<srcmgr_state::ProfileStore, String> {
     let root = profile_root(options)?;
     srcmgr_state::ProfileStore::open(&root).map_err(|error| error.to_string())
 }
@@ -909,7 +924,7 @@ fn short(token: &str) -> &str {
     &token[..token.len().min(12)]
 }
 
-fn kind_name(kind: ChangeKind) -> &'static str {
+pub(crate) fn kind_name(kind: ChangeKind) -> &'static str {
     match kind {
         ChangeKind::Unmodified => "unmodified",
         ChangeKind::Modified => "modified",
@@ -941,7 +956,11 @@ fn code(kind: ChangeKind) -> char {
 
 /// Shows a canonical path without the Windows verbatim prefix. Display only;
 /// stored and compared paths keep their canonical form.
-fn display_path(path: &Path) -> String {
+///
+/// The prefix is `\\?\` (four characters: two separators, `?`, separator).
+/// This stripped `\?\`, which is not a prefix of it, so the prefix was never
+/// removed: `trust grant` has printed `\\?\D:\...` since it shipped.
+pub(crate) fn display_path(path: &Path) -> String {
     let text = path.display().to_string();
-    text.strip_prefix(r"\?\").map_or(text.clone(), str::to_owned)
+    text.strip_prefix(r"\\?\").map_or_else(|| text.clone(), str::to_owned)
 }

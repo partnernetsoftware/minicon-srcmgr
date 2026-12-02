@@ -90,18 +90,15 @@ impl VcsBackend for GitBackend {
         BackendKind::Git
     }
 
-    fn capability(&self, capability: Capability) -> CapabilityState {
-        match capability {
-            Capability::ReadStatus | Capability::ReadDiff | Capability::Stage | Capability::Commit => {
-                match self.installation.require_supported() {
-                    Ok(()) => CapabilityState::Available,
-                    Err(_) => CapabilityState::Unavailable {
-                        reason: "installed Git is older than the 2.43 product floor",
-                    },
-                }
-            }
-            Capability::Push => CapabilityState::Unsupported {
-                reason: "remote publication is not implemented in the current slice",
+    fn capability(&self, _capability: Capability) -> CapabilityState {
+        // Every capability the product offers depends on the same thing: a Git
+        // at or above the floor. `push` was marked unsupported here after it
+        // had shipped (0.0.9); no product code read that state, and the first
+        // consumer, `control capabilities`, reported it as fact.
+        match self.installation.require_supported() {
+            Ok(()) => CapabilityState::Available,
+            Err(_) => CapabilityState::Unavailable {
+                reason: "installed Git is older than the 2.43 product floor",
             },
         }
     }

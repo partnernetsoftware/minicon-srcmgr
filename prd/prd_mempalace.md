@@ -389,6 +389,32 @@ enforced in code or a fixture today.
   push, and the whole chained command (commit, tag, push) never ran. Commit
   with `-F <file>`, and keep push on its own line.
 
+- **A value the pipeline checks is read from a tool, never typed from
+  memory.** The release assembly was given a forty-character source SHA of
+  which the last twenty were invented; its fail-closed check caught it.
+  `git rev-parse <commit>` is the only source for that argument.
+- **A download is verified by content, and the verifier is tested too.** Six
+  cell artifacts were reported missing by a script whose check was
+  `ls a.zip b.tar.gz`: that fails when either glob is empty, so every cell was
+  judged missing and deleted. Count the matches instead of trusting `ls`.
+- **"No space on device" is a rustc IO error, not a code error.** Three test
+  targets failed to compile at once with `rustc-LLVM ERROR: IO failure on
+  output stream`. `target/debug` had grown to 9.5 GiB over the session's
+  builds; `cargo clean` released 11.4 GiB. When several crates fail together
+  with no diagnostic, read `df` before the source.
+- **A new reporting surface exposes stale statements.** `control capabilities`
+  was the first code ever to read `Capability::Push`, and reported push as
+  unsupported years after it shipped. Before a verb reports a state, grep for
+  who else reads it: if nobody, the state was never checked and may be wrong.
+- **A helper that strips a prefix should be tested against a real prefix.**
+  `display_path` stripped `\?\` where the Windows verbatim prefix is
+  `\\?\`, so it had never removed anything and `trust grant` printed the
+  prefix from the day it shipped. The comment said what it meant; the bytes
+  said otherwise.
+- **`gh` outside a checkout needs `-R`.** `gh release create` and
+  `gh release download` fail with "not a git repository" when run from a
+  download directory. This was recorded once already and was missed again.
+
 
 ## Four reading paths
 

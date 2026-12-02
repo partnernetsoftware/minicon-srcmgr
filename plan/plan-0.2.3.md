@@ -1,7 +1,7 @@
 # 0.2.3 the control surface
 
-Status: `[_]` planned, not started. The workspace version stays **0.2.1** until
-this version's work begins.
+Status: `[-]` in progress. S1, the observe verbs, is built and verified; the
+write half (S2-S4) is not started. The workspace version is **0.2.2**.
 
 ## Why this version exists
 
@@ -119,11 +119,11 @@ take keys.
 
 | Case | Required outcome | State |
 |---|---|---|
-| K1 · observe | Each read verb emits one document with the schema string and the pinned field set | `[_]` |
+| K1 · observe | Each read verb emits one document with the schema string and the pinned field set | `[v]` `crates/srcmgr-cli/tests/control.rs` pins the field set of `version`, `capabilities`, `list-repositories` and `repo-snapshot`, shows an unfinished merge with its unmerged path, and proves with a marker-writing Git that `repo-snapshot` refuses an untrusted repository before Git runs |
 | K2 · plan | A plan lists exactly the effects its apply performs; nothing is written at plan time | `[_]` |
 | K3 · execute | Stale, replayed and foreign-instance plans are refused without a write; a job records the observed outcome | `[_]` |
 | K4 · destructive | A destructive plan needs the setting and the flag; default refuses | `[_]` |
-| K5 · gate | No `control` verb reaches repository Git on an untrusted repository | `[_]` |
+| K5 · gate | No `control` verb reaches repository Git on an untrusted repository | `[-]` Proven for `repo-snapshot`, the only observe verb that touches a repository; the write verbs join when they exist |
 
 ## Selected verification and stopping
 
@@ -147,5 +147,27 @@ naming them.
 
 ## Execution record
 
-Nothing built yet. The first round starts with S1, because the observe verbs
-prove the schema and the trust lookup before any plan exists.
+The first round built S1; the record follows.
+
+### 2026-12-02 · observe first, through the same gate
+
+- **Built.** `crates/srcmgr-cli/src/control.rs`: `version`, `capabilities`,
+  `list-repositories`, `repo-snapshot` and `jobs`, each one JSON document with
+  `"schema": "minicon-srcmgr.control/1"`. `repo-snapshot` reuses
+  `open_trusted`, so it passes the same gate as `status`, and reports what the
+  window shows: head, entries, the operation, whether writes are blocked, the
+  unmerged paths and a job record left behind. `jobs` is empty and says so
+  until S3 records one. The write verbs are refused by name as not in this
+  build, not as typos.
+- **Field names are static.** `minicon_core::json::object` takes
+  `&'static str` keys, which is the right constraint for a schema a script
+  depends on: a field that varies carries a varying value, never a varying key.
+- **A capability statement was stale, and the new verb exposed it.**
+  `capabilities` reported `push` as unsupported long after push shipped. No
+  product code read `Capability::Push`; the new verb was its first consumer and
+  reported it as fact. It now follows the Git floor like the others.
+- **Evidence.** `cargo test -p srcmgr-cli --test control`: 8 passed. The
+  negative is a Git that writes a marker when executed; the marker never
+  appears for an untrusted repository.
+- **Open.** S2 `plan-action`, S3 `execute-plan` and `wait-job`, S4 the
+  destructive class. `jobs` records nothing yet.

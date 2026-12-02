@@ -107,6 +107,10 @@ Status: published 2026-11-09 as [v0.1.2](https://github.com/partnernetsoftware/m
 
 Per cell, an archive contains the executable, a README, a checksum list and a receipt naming the source SHA and the asset digests. A cell whose runtime court did not pass is never packaged, and a partial matrix is never a release candidate. [The 0.1.2 plan](../plan/plan-0.1.2.md) owns the evidence.
 
+## 0.2.2 delivery target
+
+Status: **published** as a pre-release, `v0.2.2-beta`, on 2026-12-02 (https://github.com/partnernetsoftware/minicon-srcmgr/releases/tag/v0.2.2-beta), under the second exit path of [the 0.2.2 plan](../plan/plan-0.2.2.md#qualification-path-and-exit-criteria): every ledger row G1-G5 is delivered with named evidence, and the clean-image and five-participant courts remain `NOT-RUN`. The same six cells, signing mode and pre-publication checks apply: six archives assembled from the cell receipts and the signed Windows bytes, `sha256sum -c` passed for all six, the packaged Windows executable reports `minicon-srcmgr 0.2.2` and is `Valid` with a timestamp. This release **removes the private command-line spelling**; its notes carry a migration table, and name the `git` options it does not accept.
+
 ## 0.2.1 delivery target
 
 Status: **published** as a pre-release, `v0.2.1-beta`, on 2026-11-26 (https://github.com/partnernetsoftware/minicon-srcmgr/releases/tag/v0.2.1-beta), under the second exit path of [the 0.2.1 plan](../plan/plan-0.2.1.md#qualification-path-and-exit-criteria): every ledger row D1-D5 is delivered with named evidence, and the clean-image and five-participant courts remain `NOT-RUN`. The same six cells, signing mode and pre-publication checks apply: six archives assembled from the cell receipts and the signed Windows bytes, `sha256sum -c` passed for all six, the packaged Windows executable reports `minicon-srcmgr 0.2.1` and is `Valid` with a timestamp. The release notes name every limit, including no composition display, no search navigation, and binary, symlink, submodule and delete/modify conflicts still refused by name.

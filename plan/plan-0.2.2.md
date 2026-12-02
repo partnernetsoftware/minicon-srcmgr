@@ -1,8 +1,8 @@
 # 0.2.2 the Git-compatible command line
 
-Status: `[-]` in progress. C1-C4 are built: the parser, repository discovery,
-the Git names and formats, and the migrated tests. The workspace version stays
-**0.2.1** until this version publishes.
+Status: `[v]` closed — published as `v0.2.2-beta` on 2026-12-02 under exit path 2,
+with the clean-image and five-participant courts named `NOT-RUN`. The workspace
+version is **0.2.2**.
 
 ## Why this version exists
 
@@ -133,7 +133,9 @@ fixture. C4 is one mechanical commit that touches no assertion.
 | G2 · porcelain | `status --porcelain=v2 -z` matches real `git` byte for byte on the emitted fields | `[v]` `porcelain_v2_and_v1_are_byte_identical_to_git` and `porcelain_matches_git_through_a_rename_and_a_conflict` compare the product's bytes with `git`'s on the same repository, through a rename record; the product passes the command through rather than rebuilding it |
 | G3 · names | `log`, `check-ignore`, `branch -m`, `config` replace the private names; the old spelling names its replacement | `[v]` `the_git_names_replace_the_private_ones_and_the_old_ones_say_so` and `branch_m_renames_through_git_and_reads_the_result_back`; `history`, `setting` and `ignore` exit 129 naming `log`, `config` and `check-ignore` |
 | G4 · gate | An untrusted repository refuses before Git runs, from `-C` and from the current directory | `[v]` `an_untrusted_repository_refuses_before_git_runs_from_either_path` uses a Git that leaves a marker when executed, from the directory, a subdirectory and `-C`; the marker never appears |
-| G5 · migration | Every integration test runs in the new spelling with its assertions intact; every caller passes | `[-]` 15 integration files moved by `scripts/migrate_cli_tests_022.py` plus three hand moves, all green with `SRCMGR_TEST_GIT`; three CI workflow calls and four scripts (`cell_runtime_court.py`, `probe_commit.py`, `probe_tabs.py`, `probe_workspace.py`) moved. The six-cell court passes locally against the binary; its CI run on the next tag is the evidence |
+| G5 · migration | Every integration test runs in the new spelling with its assertions intact; every caller passes | `[v]` Six native cells run
+  [46846471262](https://github.com/partnernetsoftware/minicon-srcmgr/actions/runs/46846471262)
+  passed on `44f1b00`, which executes the court script on every cell. 15 integration files moved by `scripts/migrate_cli_tests_022.py` plus three hand moves, all green with `SRCMGR_TEST_GIT`; three CI workflow calls and four scripts (`cell_runtime_court.py`, `probe_commit.py`, `probe_tabs.py`, `probe_workspace.py`) moved. The six-cell court passes locally against the binary; its CI run on the next tag is the evidence |
 
 ## Selected verification and stopping
 
@@ -234,5 +236,22 @@ The first round built C1-C4 together; the record follows.
   succeeds and `remote list` is refused with the status message, because every
   verb goes through the status capability check. That predates this version and
   is recorded here rather than changed inside a release.
-- **Open.** The tag moves to the corrected commit; six cells, assembly and
-  publication follow a green run.
+- **Published, 2026-12-02.** The owner authorised moving the tag; it now
+  points at `44f1b00`. Six cells [46846471262] and signing
+  [46846556135](https://github.com/partnernetsoftware/minicon-srcmgr/actions/runs/46846556135)
+  both succeeded on it. `scripts/assemble_release.py` exited 0 over the six cell
+  artifacts and the signed bytes; `sha256sum -c` passed for all six; the packaged
+  executable reports `minicon-srcmgr 0.2.2` and is `Valid` with a timestamp. Two
+  archives re-downloaded from the release page hash to the digests in
+  `SHA256SUMS.txt`. The notes carry the measured bytes and a migration table
+  for every renamed verb.
+- **Two defects found on the way, both older than this version.**
+  `display_path` stripped `\?\` where the Windows verbatim prefix is
+  `\\?\`, so `trust grant` had printed the prefix since it shipped; fixed, and
+  `control repo-snapshot` shares the correction. `Capability::Push` was still
+  `Unsupported` long after push shipped in 0.0.9, and no product code read it
+  until `control capabilities` reported it as fact; it now follows the Git
+  floor like every other capability.
+- **Not done here.** `git log` option parity, `status` long format, `add -p`,
+  aliases, a configuration file, and discovery that accepts a `.git` file or a
+  bare repository. They are named in the release notes.

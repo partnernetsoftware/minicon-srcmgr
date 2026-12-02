@@ -75,8 +75,22 @@ pub enum Command {
     CheckIgnore { path: OsString },
     /// `config get|set <key> [value]`
     Config { action: ConfigAction },
+    /// `control <verb>`: the observe verbs of the management surface
+    /// ([PRD 13]). `plan-action`, `execute-plan` and `wait-job` arrive with
+    /// the write half and are refused by name until then.
+    Control { verb: ControlVerb },
     /// `--version`, `-V` or `version`
     Version,
+}
+
+/// The `control` verbs this build answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlVerb {
+    Version,
+    Capabilities,
+    ListRepositories,
+    RepoSnapshot,
+    Jobs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +221,7 @@ where
         "log" => log(rest)?,
         "check-ignore" => check_ignore(rest)?,
         "config" => config(rest)?,
+        "control" => Command::Control { verb: control(rest)? },
         // The removed private spelling names its replacement instead of
         // failing as an unknown word.
         "history" => return Err(Usage(REPLACED_HISTORY.into())),
@@ -568,7 +583,7 @@ Commands (git spelling first; SrcMgr verbs keep their own names):
    config      get or set a SrcMgr preference
    trust       grant or revoke repository trust
    gui         open the workspace window
-   control     the management surface (planned, 0.2.3)
+   control     the management surface: version, capabilities, list-repositories, repo-snapshot, jobs
 
 'minicon-srcmgr <command> -h' prints that command's options.";
 const USAGE_SHORT: &str = "run 'minicon-srcmgr -h' for the command list.";
@@ -580,6 +595,30 @@ const CONFIG_USAGE: &str = "config get <key> | config set <key> <value>";
 const REPLACED_HISTORY: &str = "'history' was removed; use 'log'. Example: minicon-srcmgr log -C <path> --limit 20";
 const REPLACED_SETTING: &str = "'setting' was removed; use 'config'. Example: minicon-srcmgr config get history.limit";
 const REPLACED_IGNORE: &str = "'ignore' was removed; use 'check-ignore'. Example: minicon-srcmgr check-ignore -C <path> -- <path>";
+const CONTROL_USAGE: &str = "control version | capabilities | list-repositories | repo-snapshot | jobs";
+/// The write verbs PRD 13 names. They are refused by name, with the reason,
+/// until the write half lands; an unknown word would suggest a typo.
+const CONTROL_WRITE_VERBS: &[&str] = &["plan-action", "execute-plan", "wait-job", "cancel-job"];
+
+/// `control <verb>`: exactly one verb, and no options of its own beyond the
+/// global ones.
+fn control(words: &[OsString]) -> Result<ControlVerb, Usage> {
+    let [verb] = words else {
+        return Err(Usage(CONTROL_USAGE.into()));
+    };
+    match verb.to_str() {
+        Some("version") => Ok(ControlVerb::Version),
+        Some("capabilities") => Ok(ControlVerb::Capabilities),
+        Some("list-repositories") => Ok(ControlVerb::ListRepositories),
+        Some("repo-snapshot") => Ok(ControlVerb::RepoSnapshot),
+        Some("jobs") => Ok(ControlVerb::Jobs),
+        Some(write) if CONTROL_WRITE_VERBS.contains(&write) => Err(Usage(format!(
+            "control {write} is not in this build; it arrives with the write half of the control surface. {CONTROL_USAGE}"
+        ))),
+        Some(other) => Err(Usage(format!("'{other}' is not a control verb. {CONTROL_USAGE}"))),
+        None => Err(Usage(CONTROL_USAGE.into())),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -674,6 +713,31 @@ mod tests {
         // An option is still reported as an option.
         let refused = parse(&["status", "--force"]).unwrap_err();
         assert!(refused.0.contains("unknown option '--force'"), "{refused}");
+    }
+
+    #[test]
+    fn control_names_its_verbs_and_refuses_the_write_ones_by_name() {
+        use ControlVerb::*;
+        for (word, verb) in [
+            ("version", Version),
+            ("capabilities", Capabilities),
+            ("list-repositories", ListRepositories),
+            ("repo-snapshot", RepoSnapshot),
+            ("jobs", Jobs),
+        ] {
+            assert_eq!(parse(&["control", word]).unwrap().command, Command::Control { verb });
+        }
+        // `-C` reaches repo-snapshot through the global options.
+        let parsed = parse(&["-C", "repo", "control", "repo-snapshot"]).unwrap();
+        assert_eq!(parsed.directory.as_deref(), Some(std::path::Path::new("repo")));
+        assert_eq!(parsed.command, Command::Control { verb: RepoSnapshot });
+        // The write verbs are named as not-in-this-build, not as typos.
+        let refused = parse(&["control", "plan-action"]).unwrap_err();
+        assert!(refused.0.contains("not in this build"), "{refused}");
+        let refused = parse(&["control", "frobnicate"]).unwrap_err();
+        assert!(refused.0.contains("not a control verb"), "{refused}");
+        assert!(parse(&["control"]).is_err(), "control needs a verb");
+        assert!(parse(&["control", "version", "extra"]).is_err(), "control takes one verb");
     }
 
     #[test]
