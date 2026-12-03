@@ -41,7 +41,7 @@ gets the same tree the accessibility stack gets, then acts and asks again.**
 │   └── a stale or absent gui is a named refusal, never an empty tree
 └── C. The loop, written down
     ├── observe → act (harness) → ui-snapshot → decide
-    ├── a skill under skills/ names the steps and the known limits
+    ├── three skills under skills/ name the steps and the known limits
     └── each UI/UX change is proven by a before/after pair of snapshots
 ```
 
