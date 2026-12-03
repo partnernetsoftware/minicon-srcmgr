@@ -51,8 +51,9 @@ pub enum Command {
     Commit { message: Option<OsString> },
     /// `draft save -m <message> | show | clear`
     Draft { action: DraftAction, message: Option<OsString> },
-    /// `gui`
-    Gui,
+    /// `gui [--control]`: open the window; `--control` lets it answer
+    /// `control ui-snapshot` on the local endpoint while it runs.
+    Gui { control: bool },
     /// `diff [--staged] [--] <path>`
     Diff { staged: bool, path: OsString },
     /// `branch [--list] | -m [<old>] <new> | create <name> | switch <name>`
@@ -91,6 +92,8 @@ pub enum ControlVerb {
     ListRepositories,
     RepoSnapshot,
     Jobs,
+    /// Asks the running `gui --control` window for the tree of its last frame.
+    UiSnapshot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +209,11 @@ where
         "unstage" => Command::Unstage { paths: operands(rest, "unstage <path>...")? },
         "commit" => commit(rest)?,
         "draft" => draft(rest)?,
-        "gui" if rest.is_empty() => Command::Gui,
+        "gui" => match rest {
+            [] => Command::Gui { control: false },
+            [flag] if flag == "--control" => Command::Gui { control: true },
+            _ => return Err(Usage("gui [--control]".into())),
+        },
         "diff" => diff(rest)?,
         "branch" => branch(rest)?,
         "remote" => remote(rest)?,
@@ -595,7 +602,7 @@ const CONFIG_USAGE: &str = "config get <key> | config set <key> <value>";
 const REPLACED_HISTORY: &str = "'history' was removed; use 'log'. Example: minicon-srcmgr log -C <path> --limit 20";
 const REPLACED_SETTING: &str = "'setting' was removed; use 'config'. Example: minicon-srcmgr config get history.limit";
 const REPLACED_IGNORE: &str = "'ignore' was removed; use 'check-ignore'. Example: minicon-srcmgr check-ignore -C <path> -- <path>";
-const CONTROL_USAGE: &str = "control version | capabilities | list-repositories | repo-snapshot | jobs";
+const CONTROL_USAGE: &str = "control version | capabilities | list-repositories | repo-snapshot | jobs | ui-snapshot";
 /// The write verbs PRD 13 names. They are refused by name, with the reason,
 /// until the write half lands; an unknown word would suggest a typo.
 const CONTROL_WRITE_VERBS: &[&str] = &["plan-action", "execute-plan", "wait-job", "cancel-job"];
@@ -612,6 +619,7 @@ fn control(words: &[OsString]) -> Result<ControlVerb, Usage> {
         Some("list-repositories") => Ok(ControlVerb::ListRepositories),
         Some("repo-snapshot") => Ok(ControlVerb::RepoSnapshot),
         Some("jobs") => Ok(ControlVerb::Jobs),
+        Some("ui-snapshot") => Ok(ControlVerb::UiSnapshot),
         Some(write) if CONTROL_WRITE_VERBS.contains(&write) => Err(Usage(format!(
             "control {write} is not in this build; it arrives with the write half of the control surface. {CONTROL_USAGE}"
         ))),

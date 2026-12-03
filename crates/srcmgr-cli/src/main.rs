@@ -78,6 +78,7 @@ fn observe(verb: args::ControlVerb) -> control::Observe {
         V::ListRepositories => O::ListRepositories,
         V::RepoSnapshot => O::RepoSnapshot,
         V::Jobs => O::Jobs,
+        V::UiSnapshot => O::UiSnapshot,
     }
 }
 
@@ -106,7 +107,7 @@ fn run(arguments: Vec<OsString>) -> Result<(), Refusal> {
         Command::Unstage { paths } => change_paths(&options, Change::Unstage, &paths)?,
         Command::Commit { message } => commit_command(&options, message.as_deref())?,
         Command::Draft { action, message } => draft_command(&options, action, message.as_deref())?,
-        Command::Gui => gui(&options)?,
+        Command::Gui { control } => gui(&options, control)?,
         Command::Diff { staged, path } => diff_command(&options, &path, staged)?,
         Command::Branch { action } => branch_command(&options, action)?,
         Command::Remote { action } => remote_command(&options, action)?,
@@ -126,7 +127,7 @@ fn run(arguments: Vec<OsString>) -> Result<(), Refusal> {
 /// Opens the workspace window. The first snapshot goes through the trust gate,
 /// so the window never shows a repository that is not granted; every later
 /// action passes the gate again on the worker.
-fn gui(options: &Options) -> Result<(), String> {
+fn gui(options: &Options, control: bool) -> Result<(), String> {
     let initial = options.directory.as_ref().map(|path| NativePath::new(path.as_os_str().to_owned()));
     let timing = if env::var_os("SRCMGR_MEASURE_UI").as_deref() == Some(std::ffi::OsStr::new("1")) {
         drop(open_profile_store(options)?);
@@ -141,7 +142,7 @@ fn gui(options: &Options) -> Result<(), String> {
             .open(profile.join(format!("timing-{}.json", std::process::id())))
             .map_err(|e| format!("cannot create exclusive UI timing receipt: {e}"))?)
     } else { None };
-    srcmgr_ui::show_entry(initial, Box::new(entry::ApplicationBackend::welcome(options.clone())), timing)
+    srcmgr_ui::show_entry(initial, Box::new(entry::ApplicationBackend::welcome(options.clone())), timing, control)
         .map_err(|error| format!("the workspace window could not be shown: {error}"))
 }
 

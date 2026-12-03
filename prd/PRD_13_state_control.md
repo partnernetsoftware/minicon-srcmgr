@@ -90,7 +90,9 @@ Once Git reports a commit or branch creation completed, a later draft-cleanup or
 
 ## Control surface
 
-Decision 2026-11-28: the `control` surface is delivered, in the shape this module already planned, as the product's own management interface beside the Git-compatible command line ([01](PRD_01_product.md#cli-contract)). It is a local command-line surface first. The named-pipe/socket transport in the next section stays a later milestone and is not implied by this one.
+Decision 2026-11-28: the `control` surface is delivered, in the shape this module already planned, as the product's own management interface beside the Git-compatible command line ([01](PRD_01_product.md#cli-contract)). It is a local command-line surface first.
+
+Decision 2026-12-02: one verb, `ui-snapshot`, also needs the running window, so the local transport in the next section is delivered with it and only for it. The window listens on a current-user-only endpoint while `gui` runs with `--control`; it answers read-only snapshots of the tree the last frame drew, produced on the UI thread; it exposes no write verb. The semantic `ui-snapshot` this module listed for M1 is that verb.
 
 Spelling is `minicon-srcmgr control <verb>`; global options come before `control`. Every verb prints one JSON document on stdout with `"schema": "minicon-srcmgr.control/1"`, or an error document and a non-zero exit. There is no network listener and no background service: a verb opens the profile, does its work and exits.
 
@@ -104,6 +106,7 @@ Spelling is `minicon-srcmgr control <verb>`; global options come before `control
 | `plan-action <verb> [-C <path>] [args...]` | trust | a plan: unpredictable id, bound repo/trust fingerprint/generation, exact effects, risk class and a sixty-second expiry; nothing is written |
 | `execute-plan <id>` | trust | the job identifier; the plan is consumed on launch, a replayed id fails, and a stale plan is refused with a reason to replan |
 | `wait-job <id> [--timeout <s>]` | trust | the job's final state and observed outcome, or `timeout` |
+| `ui-snapshot [-C <path>]` | a running `gui --control` | the semantic tree of the last drawn frame: the window's identity, pixel size and scale factor, and, for each node, id, parent, role, name, text, a rectangle in client pixels and the editable, clickable and focused flags. Refused by name when no window is listening |
 
 `plan-action` accepts the write verbs the window already offers through the same operation gate: `stage`, `unstage`, `commit`, `create-branch`, `switch-branch`, `merge`, `rebase`, `checkout` and the remote writes. A plan never carries a raw Git argument list; there is no escape hatch to arbitrary Git.
 

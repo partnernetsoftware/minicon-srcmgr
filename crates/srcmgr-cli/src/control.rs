@@ -1,16 +1,20 @@
 //! The `control` surface: observe the product and its repositories, then act
 //! through the same gate the window uses ([PRD 13]).
 //!
-//! This module is S1, the observe verbs. Each prints one JSON document on
-//! stdout with `"schema": "minicon-srcmgr.control/1"`, or an error document and
-//! a non-zero exit. There is no listener and no service: a verb opens the
-//! profile, does its work and exits.
+//! Each verb prints one JSON document on stdout with
+//! `"schema": "minicon-srcmgr.control/1"`, or an error document and a non-zero
+//! exit. The observe verbs open the profile, do their work and exit.
+//! `ui-snapshot` is the exception: it asks a running `gui --control` window
+//! over the local endpoint and prints what the window answers.
 //!
 //! Field names are `&'static str` because the schema is fixed and pinned by a
 //! fixture per verb; a field that varies carries a varying *value*, never a
 //! varying key.
 
+use std::{io::{Read, Write}, time::Duration};
+
 use minicon_core::json::{self, JsonValue};
+use minicon_platform::ipc::{IpcEndpoint, NativeStream};
 use srcmgr_domain::{Capability, CapabilityState, Generation, HeadState, VcsBackend};
 use srcmgr_git::MINIMUM_GIT;
 
@@ -27,16 +31,22 @@ pub enum Observe {
     ListRepositories,
     RepoSnapshot,
     Jobs,
+    UiSnapshot,
 }
 
 /// One control verb, run to completion.
 pub fn run(options: &Options, observe: Observe) -> Result<(), String> {
+    if observe == Observe::UiSnapshot {
+        // Printed by the window, framed and forwarded; not built here.
+        return ui_snapshot();
+    }
     let document = match observe {
         Observe::Version => version(),
         Observe::Capabilities => capabilities(options)?,
         Observe::ListRepositories => list_repositories(options)?,
         Observe::RepoSnapshot => repo_snapshot(options)?,
         Observe::Jobs => jobs(options)?,
+        Observe::UiSnapshot => unreachable!("answered above"),
     };
     print(document)
 }
@@ -177,4 +187,44 @@ fn repo_snapshot(options: &Options) -> Result<JsonValue, String> {
 fn jobs(options: &Options) -> Result<JsonValue, String> {
     let _store = crate::open_profile_store(options)?;
     Ok(envelope(vec![("jobs", JsonValue::Array(Vec::new()))]))
+}
+
+/// The endpoint the window listens on. Must equal the window's own name; a
+/// mismatch is a build defect, not a runtime state.
+const ENDPOINT_NAME: &str = "minicon-srcmgr.ui-control";
+
+/// The verb, as the window's endpoint expects it: bare, with no newline.
+const SNAPSHOT_VERB: &str = "ui-snapshot";
+
+/// The longest answer accepted. Matches the window's own cap; a longer frame
+/// is a peer that is not the window.
+const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+
+/// How long to wait for a window to answer once connected. The window builds
+/// the tree on its UI thread; an idle window answers in milliseconds.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Asks the running window for the tree of its last frame and prints what it
+/// answers. The window owns the schema; this side only frames, forwards and
+/// bounds. The refusal names the flag that opens the endpoint, so an agent
+/// that forgot `--control` learns what to do rather than seeing an empty tree.
+fn ui_snapshot() -> Result<(), String> {
+    let endpoint = IpcEndpoint::NamedPipe(format!(r"\\.\pipe\{ENDPOINT_NAME}"));
+    let mut stream = NativeStream::connect(&endpoint, Duration::from_millis(500)).map_err(|_| {
+        "no window is answering ui-snapshot; start the window with: minicon-srcmgr gui --control".to_owned()
+    })?;
+    stream.set_io_timeout(ANSWER_TIMEOUT).map_err(|error| error.to_string())?;
+    let verb = SNAPSHOT_VERB.as_bytes();
+    stream.write_all(&(verb.len() as u32).to_le_bytes()).map_err(|error| error.to_string())?;
+    stream.write_all(verb).map_err(|error| error.to_string())?;
+    let mut prefix = [0u8; 4];
+    stream.read_exact(&mut prefix).map_err(|error| error.to_string())?;
+    let length = u32::from_le_bytes(prefix) as usize;
+    if length > MAX_ANSWER_BYTES {
+        return Err(format!("the window's answer is {length} bytes, over the {MAX_ANSWER_BYTES}-byte cap"));
+    }
+    let mut document = vec![0u8; length];
+    stream.read_exact(&mut document).map_err(|error| error.to_string())?;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&document).map_err(|error| error.to_string())
 }

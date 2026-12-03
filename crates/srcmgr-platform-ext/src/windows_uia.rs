@@ -535,6 +535,11 @@ impl Attachment {
             );
         }
     }
+    /// The window this attachment was validated against, as the platform's
+    /// opaque native identity. It is the same value the UIA root publishes.
+    pub(super) fn native_identity(&self) -> Option<i64> {
+        self.alive.load(Ordering::Acquire).then_some(self.hwnd.0 as isize as i64)
+    }
     pub(super) fn focus(&self) {
         if self.alive.load(Ordering::Acquire) {
             unsafe {

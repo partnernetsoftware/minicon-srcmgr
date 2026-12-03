@@ -7,10 +7,12 @@ use srcmgr_platform_ext::{
 };
 use std::collections::BTreeMap;
 
+/// The tree a frame built. `snapshot` renders the same scene for
+/// `control ui-snapshot`, so the fields it reads are visible to it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Scene {
-    tree: PublishedTree,
-    disabled: Vec<u32>,
+    pub(super) tree: PublishedTree,
+    pub(super) disabled: Vec<u32>,
     bindings: BTreeMap<u32, Binding>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -136,7 +138,7 @@ impl Builder {
     }
 }
 
-fn build(workspace: &Workspace, surface: Surface, pending: usize) -> Scene {
+pub(super) fn build(workspace: &Workspace, surface: Surface, pending: usize) -> Scene {
     let Surface {
         width,
         height,

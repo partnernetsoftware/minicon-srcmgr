@@ -216,6 +216,15 @@ impl Publisher {
         #[cfg(windows)]
         self.native.focus();
     }
+    /// The window's native identity as this attachment validated it: the
+    /// platform's own value when it had one, else the one found by title and
+    /// process. `None` when there is no attachment or it is no longer alive.
+    pub fn native_identity(&self) -> Option<i64> {
+        #[cfg(windows)]
+        { self.native.native_identity() }
+        #[cfg(not(windows))]
+        { None }
+    }
 }
 #[cfg(windows)]
 mod windows_uia;

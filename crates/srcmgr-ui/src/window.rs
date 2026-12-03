@@ -26,6 +26,8 @@ use minicon_ui_core::pixel::{blend_mask_xrgb, fill_xrgb_rect};
 use crate::model::{Backend, Job, Line, PromptAction, Reply, Snapshot, Tone, short};
 use crate::workspace::{ChangesAction, CommitFocus, Confirm, Effect, Key, Pane, PromptKind, Workspace};
 mod accessibility;
+mod control;
+mod snapshot;
 
 enum ClipboardRequest { Read, Write { text: String, cut: bool } }
 enum ClipboardTask {
@@ -101,12 +103,16 @@ pub fn show_with_timing(snapshot: Snapshot, backend: Box<dyn Backend>, timing: O
     run_pixel_window(options, Box::new(application))
 }
 
-pub fn show_entry(initial_path: Option<srcmgr_domain::NativePath>, backend: Box<dyn Backend>, timing: Option<std::fs::File>) -> Result<(), PixelWindowError> {
+/// Opens the window at Welcome, optionally serving `control ui-snapshot` on
+/// the local endpoint while it runs. `control` is the `--control` opt-in: off,
+/// nothing listens.
+pub fn show_entry(initial_path: Option<srcmgr_domain::NativePath>, backend: Box<dyn Backend>, timing: Option<std::fs::File>, control: bool) -> Result<(), PixelWindowError> {
     let snapshot = Snapshot::welcome();
     let options = PixelWindowOptions::new(snapshot.title.clone(), LogicalSize { width: 1040.0, height: 680.0 });
     let mut application = StatusWindow::new(snapshot, backend);
     application.initial_path = initial_path;
     application.timing = timing.map(TimingReceipt::new);
+    application.control_requested = control;
     run_pixel_window(options, Box::new(application))
 }
 
@@ -114,6 +120,10 @@ struct StatusWindow {
     accessibility: Option<srcmgr_platform_ext::Publisher>,
     accessible_scene: Option<accessibility::Scene>,
     accessibility_revision: u64,
+    /// Present only while `gui --control` runs and the endpoint bound.
+    control: Option<control::Requests>,
+    /// Whether the run asked for `--control`; read once in `opened`.
+    control_requested: bool,
     workspace: Workspace,
     backend: Option<Box<dyn Backend>>,
     jobs: Option<Sender<Job>>,
@@ -144,6 +154,8 @@ impl StatusWindow {
             accessibility: None,
             accessible_scene: None,
             accessibility_revision: 0,
+            control: None,
+            control_requested: false,
             workspace: Workspace::new(snapshot),
             backend: Some(backend),
             jobs: None,
@@ -764,6 +776,12 @@ impl PixelWindowApplication for StatusWindow {
             }
         }
         self.start_worker(window)?;
+        if self.control_requested {
+            match control::listen(window.waker()) {
+                Ok(requests) => self.control = Some(requests),
+                Err(reason) => { let _ = self.workspace.reply(Reply::Notice(format!("Control endpoint unavailable: {reason}"))); }
+            }
+        }
         let effect = self.workspace.open();
         let directive = self.dispatch(effect);
         // The stored language arrives before the first frame, so Welcome is not
@@ -807,6 +825,26 @@ impl PixelWindowApplication for StatusWindow {
                     }
                 }
                 self.accessibility_requests(window)?;
+                if let Some(requests) = self.control.as_mut() {
+                    // Answered here, on the UI thread, from the surface the
+                    // frame last drew. Before the first frame there is nothing
+                    // drawn to describe, and the caller is told so.
+                    let surface = self.surface;
+                    let workspace = &self.workspace;
+                    let pending = self.pending + self.queued.len();
+                    let revision = self.accessibility_revision;
+                    let context = self.workspace.accessibility_context();
+                    let scale_factor = window.scale_factor()?;
+                    // The platform's pixel window on Windows reports no
+                    // identity; the accessibility attachment found and
+                    // validated the window, so its value is the one to aim at.
+                    let native_identity = self.accessibility.as_ref().and_then(|publisher| publisher.native_identity()).or_else(|| window.native_identity());
+                    let _ = control::answer(requests, || {
+                        surface.map_or_else(|| snapshot::refusal("no frame has been drawn"), |surface| {
+                            snapshot::render(workspace, surface, pending, &snapshot::Placement { native_identity, scale_factor, revision, context })
+                        })
+                    });
+                }
                 if self.pending == 0 && self.queued.is_empty()
                     && let Some(path) = self.initial_path.take() && !self.workspace.modal() {
                     let effect = self.workspace.open_path(path);
