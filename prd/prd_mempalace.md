@@ -414,6 +414,24 @@ enforced in code or a fixture today.
 - **`gh` outside a checkout needs `-R`.** `gh release create` and
   `gh release download` fail with "not a git repository" when run from a
   download directory. This was recorded once already and was missed again.
+- **Cargo never deletes a superseded unit, and records no "last used".**
+  `target/` reached 9.5 GiB and 3.4 GiB again within a day because each
+  feature change, dependency bump or invocation shape (`-p` against
+  `--workspace`, `check` against `build`, one package against another, each
+  resolving its own features) gives a unit a new hash and leaves the old
+  file in place. `invoked.timestamp` and the incremental directory mtime do
+  not change on a cached build (measured), so an age-based sweep such as
+  `cargo sweep --time` removes files that are in use. The only authority on
+  what is live is cargo's own `--message-format=json`, and three of its
+  shapes had to be measured before a prune was safe: `filenames` names the
+  uplifted copy (same inode as the body under `deps/`, link count 2), not the
+  body; `build-script-executed` has no `filenames` and names `out_dir`; and
+  the script's own artifact lives in a second `build/` directory under
+  another hash. A shape the prune does not ask about looks like an orphan:
+  the first runs left `clippy` 41 units to rebuild and `check` 37. So the
+  shapes are read from the workflows and scripts, and a prune that does not
+  verify afterwards is not a prune but a guess.
+  `scripts/prune_rust_artifacts.py` is the result; `--reclaim` costs 78 s.
 
 
 ## Four reading paths
