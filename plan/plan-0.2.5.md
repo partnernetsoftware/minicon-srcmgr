@@ -177,6 +177,41 @@ would stumble on, change that one thing, take the snapshot again, and show the
 pair. A round that cannot show a difference in the tree, or that adds a control
 without removing a reason for it, is not a round.
 
+### Round 1 · 2026-12-07 · the verbatim prefix
+
+The thing to stumble on: the repository tab and the window title read
+`Repository \\?\D:\dev\...`. A reader takes it for a broken path, and an agent
+matching a tab against a path it was given cannot.
+
+The cause was one rule in two places, and both wrong in a different way. The
+window's tree used `NativePath::display_label`, which escaped control
+characters but kept the prefix Rust's `canonicalize` adds. The command line
+had its own `display_path`, which tried to strip the prefix and stripped
+`\?\` where the prefix is `\\?\`, so it had never removed anything. The fix
+is one rule in one place: `display_label` drops the prefix (both the disk and
+the `UNC` form) and escapes as before, and `display_path` now calls it. The
+stored path is untouched, because Git and external applications are given the
+canonical spelling (PRD 11 binds identity, not labels).
+
+| | before (commit 8acb6c6, 2026-12-03) | after (this commit, 2026-12-07) |
+|---|---|---|
+| frame name | `MiniCon SrcMgr - minicon-srcmgr \| \\?\D:\dev\partnernetsoftware\minicon-srcmgr` | `MiniCon SrcMgr - minicon-srcmgr \| D:\dev\partnernetsoftware\minicon-srcmgr` |
+| repository tab | `Repository \\?\D:\dev\partnernetsoftware\minicon-srcmgr` | `Repository D:\dev\partnernetsoftware\minicon-srcmgr` |
+| names and texts carrying the prefix | 2 | 0 |
+| `trust grant` on the command line | `trusted \\?\D:\...\ .git` | `trusted D:\dev\partnernetsoftware\minicon-srcmgr\.git` |
+
+Both snapshots were taken with the same command against the same repository
+on the development machine. The node count differs (34 against 30) because
+the working tree had fewer changed files on the second day, not because of
+this round.
+
+Evidence: `srcmgr-domain` 6 unit cases including the four prefix forms
+(disk, UNC, prefix in the middle of a name, no prefix); `srcmgr-cli` and
+`srcmgr-domain` together 21 suites, 190 passed, with the existing
+`control.rs` case that asserts the prefix is absent; `srcmgr-ui` 159 passed;
+clippy clean. The one deliberate second copy, the test oracle in `tools.rs`
+that must not call the production helper, was left alone.
+
 ## Execution record
 
 ### 2026-12-03 · U1 render

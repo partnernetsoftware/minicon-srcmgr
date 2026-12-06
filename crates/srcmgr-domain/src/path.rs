@@ -97,6 +97,12 @@ impl NativePath {
 
     /// A human label with control, bidirectional and invalid units escaped.
     /// It is for display only and never a mutation identity.
+    ///
+    /// On Windows a canonicalised path carries the verbatim prefix
+    /// (`\\?\D:\...`, or `\\?\UNC\host\share\...`), which Rust's
+    /// `canonicalize` adds and which no reader wants to see. The label shows
+    /// the same path without it. The stored value is untouched: it is what
+    /// Git is given and what paths are compared by.
     #[must_use]
     pub fn display_label(&self) -> String {
         #[cfg(unix)]
@@ -126,8 +132,28 @@ impl NativePath {
                     }
                 }
             }
-            label
+            without_verbatim_prefix(&label).into_owned()
         }
+    }
+}
+
+/// The Windows verbatim prefix forms, as `display_label` escapes them. Both
+/// separators are written here as `\`: a verbatim path does not use `/`.
+#[cfg(windows)]
+const VERBATIM_DISK: &str = r"\\?\";
+#[cfg(windows)]
+const VERBATIM_UNC: &str = r"\\?\UNC\";
+
+/// `\\?\D:\x` becomes `D:\x`; `\\?\UNC\host\share\x` becomes
+/// `\\host\share\x`. Anything else is returned as it is. The comparison is on
+/// the escaped label, which leaves `\`, `?`, letters and `:` as they are.
+#[cfg(windows)]
+fn without_verbatim_prefix(label: &str) -> std::borrow::Cow<'_, str> {
+    // `\\?\UNC\` is tested first: `\\?\` is a prefix of it.
+    if let Some(rest) = label.strip_prefix(VERBATIM_UNC) {
+        std::borrow::Cow::Owned(format!(r"\\{rest}"))
+    } else {
+        std::borrow::Cow::Borrowed(label.strip_prefix(VERBATIM_DISK).unwrap_or(label))
     }
 }
 
@@ -169,5 +195,23 @@ mod tests {
         let path = NativePath::from_tool_bytes("中文 space.txt".as_bytes()).expect("utf-8 path");
         assert_eq!(path.as_os_str(), OsStr::new("中文 space.txt"));
         assert_eq!(path.display_label(), "中文 space.txt");
+    }
+
+    /// Rust's `canonicalize` on Windows returns a verbatim path; Git is given
+    /// that form and a reader is shown the plain one.
+    #[cfg(windows)]
+    #[test]
+    fn label_drops_the_windows_verbatim_prefix_and_keeps_the_path() {
+        let disk = NativePath::new(r"\\?\D:\work\repo");
+        assert_eq!(disk.display_label(), r"D:\work\repo");
+        assert_eq!(disk.as_os_str(), OsStr::new(r"\\?\D:\work\repo"), "the stored path is what Git is given");
+
+        let share = NativePath::new(r"\\?\UNC\server\share\repo");
+        assert_eq!(share.display_label(), r"\\server\share\repo");
+
+        // Only a prefix is removed: the same characters in the middle of a
+        // name are part of the name.
+        assert_eq!(NativePath::new(r"D:\a\\?\b").display_label(), r"D:\a\\?\b");
+        assert_eq!(NativePath::new(r"D:\plain").display_label(), r"D:\plain");
     }
 }

@@ -704,7 +704,7 @@ pub(crate) fn trust(options: &Options, action: TrustAction) -> Result<(), String
             if removed {
                 println!("revoked trust for {}", display_path(&git_dir));
             } else {
-                println!("no grant existed for {} (store: {})", display_path(&git_dir), path.display());
+                println!("no grant existed for {} (store: {})", display_path(&git_dir), display_path(&path));
             }
         }
     }
@@ -955,13 +955,14 @@ fn code(kind: ChangeKind) -> char {
     }
 }
 
-/// Shows a canonical path without the Windows verbatim prefix. Display only;
-/// stored and compared paths keep their canonical form.
+/// Shows a canonical path as a reader expects it: without the Windows
+/// verbatim prefix, and with control characters escaped. Display only; stored
+/// and compared paths keep their canonical form.
 ///
-/// The prefix is `\\?\` (four characters: two separators, `?`, separator).
-/// This stripped `\?\`, which is not a prefix of it, so the prefix was never
-/// removed: `trust grant` has printed `\\?\D:\...` since it shipped.
+/// This is `NativePath::display_label`, which owns the rule. An earlier copy
+/// of it here stripped `\?\` where the prefix is `\\?\` (four characters), so
+/// it had never removed anything; the rule then lived in two places and was
+/// wrong in the one the window did not use.
 pub(crate) fn display_path(path: &Path) -> String {
-    let text = path.display().to_string();
-    text.strip_prefix(r"\\?\").map_or_else(|| text.clone(), str::to_owned)
+    NativePath::new(path.as_os_str().to_owned()).display_label()
 }
