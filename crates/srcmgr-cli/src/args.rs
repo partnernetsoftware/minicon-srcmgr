@@ -85,7 +85,7 @@ pub enum Command {
 }
 
 /// The `control` verbs this build answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlVerb {
     Version,
     Capabilities,
@@ -94,6 +94,23 @@ pub enum ControlVerb {
     Jobs,
     /// Asks the running `gui --control` window for the tree of its last frame.
     UiSnapshot,
+    /// Makes a plan for one write and stores it; writes nothing.
+    PlanAction { action: PlanAction },
+    /// Consumes a plan and launches the job it describes.
+    ExecutePlan { id: OsString, confirm_destructive: bool },
+    /// Waits for a job to reach a final state.
+    WaitJob { id: OsString, timeout: u64 },
+}
+
+/// One write `plan-action` can plan. The same four the window offers with an
+/// ordinary risk class; a raw Git argument list is not among them and never
+/// will be (PRD 13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanAction {
+    Stage { paths: Vec<String> },
+    Unstage { paths: Vec<String> },
+    CreateBranch { name: String },
+    SwitchBranch { name: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -602,29 +619,112 @@ const CONFIG_USAGE: &str = "config get <key> | config set <key> <value>";
 const REPLACED_HISTORY: &str = "'history' was removed; use 'log'. Example: minicon-srcmgr log -C <path> --limit 20";
 const REPLACED_SETTING: &str = "'setting' was removed; use 'config'. Example: minicon-srcmgr config get history.limit";
 const REPLACED_IGNORE: &str = "'ignore' was removed; use 'check-ignore'. Example: minicon-srcmgr check-ignore -C <path> -- <path>";
-const CONTROL_USAGE: &str = "control version | capabilities | list-repositories | repo-snapshot | jobs | ui-snapshot";
-/// The write verbs PRD 13 names. They are refused by name, with the reason,
-/// until the write half lands; an unknown word would suggest a typo.
-const CONTROL_WRITE_VERBS: &[&str] = &["plan-action", "execute-plan", "wait-job", "cancel-job"];
+const CONTROL_USAGE: &str = "control version | capabilities | list-repositories | repo-snapshot | jobs | ui-snapshot | plan-action <verb> [--] <args> | execute-plan <id> [--confirm-destructive] | wait-job <id> [--timeout <s>] | cancel-job";
+const PLAN_USAGE: &str = "plan-action stage|unstage [--] <path>... | plan-action create-branch|switch-branch <name>";
+const EXECUTE_USAGE: &str = "execute-plan <id> [--confirm-destructive]";
+const WAIT_USAGE: &str = "wait-job <id> [--timeout <seconds>]";
 
-/// `control <verb>`: exactly one verb, and no options of its own beyond the
-/// global ones.
+/// A verb PRD 13 names that this build does not answer. Refused by name, with
+/// the reason, so it is not mistaken for a typo.
+const CONTROL_UNBUILT_VERBS: &[&str] = &["cancel-job"];
+
+/// `control <verb>`: one verb and its own operands, nothing else.
 fn control(words: &[OsString]) -> Result<ControlVerb, Usage> {
-    let [verb] = words else {
+    let Some((verb, rest)) = words.split_first() else {
         return Err(Usage(CONTROL_USAGE.into()));
     };
-    match verb.to_str() {
-        Some("version") => Ok(ControlVerb::Version),
-        Some("capabilities") => Ok(ControlVerb::Capabilities),
-        Some("list-repositories") => Ok(ControlVerb::ListRepositories),
-        Some("repo-snapshot") => Ok(ControlVerb::RepoSnapshot),
-        Some("jobs") => Ok(ControlVerb::Jobs),
-        Some("ui-snapshot") => Ok(ControlVerb::UiSnapshot),
-        Some(write) if CONTROL_WRITE_VERBS.contains(&write) => Err(Usage(format!(
-            "control {write} is not in this build; it arrives with the write half of the control surface. {CONTROL_USAGE}"
+    let verb = verb.to_str().ok_or_else(|| Usage(CONTROL_USAGE.to_owned()))?;
+    match verb {
+        "version" if rest.is_empty() => Ok(ControlVerb::Version),
+        "capabilities" if rest.is_empty() => Ok(ControlVerb::Capabilities),
+        "list-repositories" if rest.is_empty() => Ok(ControlVerb::ListRepositories),
+        "repo-snapshot" if rest.is_empty() => Ok(ControlVerb::RepoSnapshot),
+        "jobs" if rest.is_empty() => Ok(ControlVerb::Jobs),
+        "ui-snapshot" if rest.is_empty() => Ok(ControlVerb::UiSnapshot),
+        "plan-action" => Ok(ControlVerb::PlanAction { action: plan_action(rest)? }),
+        "execute-plan" => {
+            let mut id = None;
+            let mut confirm_destructive = false;
+            for word in rest {
+                if word == "--confirm-destructive" {
+                    confirm_destructive = true;
+                } else if id.is_none() {
+                    id = Some(word.clone());
+                } else {
+                    return Err(Usage(EXECUTE_USAGE.into()));
+                }
+            }
+            Ok(ControlVerb::ExecutePlan { id: id.ok_or_else(|| Usage(EXECUTE_USAGE.to_owned()))?, confirm_destructive })
+        }
+        "wait-job" => {
+            let mut id = None;
+            let mut timeout = 30_u64;
+            let mut index = 0;
+            while index < rest.len() {
+                if rest[index] == "--timeout" {
+                    index += 1;
+                    let word = rest.get(index).ok_or_else(|| Usage(WAIT_USAGE.to_owned()))?;
+                    timeout = word.to_str().and_then(|value| value.parse().ok())
+                        .filter(|seconds| *seconds > 0 && *seconds <= 3600)
+                        .ok_or_else(|| Usage("--timeout needs 1 to 3600 seconds".into()))?;
+                } else if id.is_none() {
+                    id = Some(rest[index].clone());
+                } else {
+                    return Err(Usage(WAIT_USAGE.into()));
+                }
+                index += 1;
+            }
+            Ok(ControlVerb::WaitJob { id: id.ok_or_else(|| Usage(WAIT_USAGE.to_owned()))?, timeout })
+        }
+        "version" | "capabilities" | "list-repositories" | "repo-snapshot" | "jobs" | "ui-snapshot" => {
+            Err(Usage(format!("control {verb} takes no argument. {CONTROL_USAGE}")))
+        }
+        unbuilt if CONTROL_UNBUILT_VERBS.contains(&unbuilt) => Err(Usage(format!(
+            "control {unbuilt} is not in this build. {CONTROL_USAGE}"
         ))),
-        Some(other) => Err(Usage(format!("'{other}' is not a control verb. {CONTROL_USAGE}"))),
-        None => Err(Usage(CONTROL_USAGE.into())),
+        other => Err(Usage(format!("'{other}' is not a control verb. {CONTROL_USAGE}"))),
+    }
+}
+
+/// `plan-action <verb> [--] <args...>`. Paths are taken after `--` or, without
+/// it, as every word that is not an option, as `stage` and `unstage` take them.
+fn plan_action(words: &[OsString]) -> Result<PlanAction, Usage> {
+    let Some((verb, rest)) = words.split_first() else {
+        return Err(Usage(PLAN_USAGE.into()));
+    };
+    let (options, operands) = split(rest);
+    if !options.is_empty() {
+        return Err(Usage(format!("plan-action takes no option of its own; write -- before paths. {PLAN_USAGE}")));
+    }
+    let names = || operands.iter().map(|word| text(word, PLAN_USAGE)).collect::<Result<Vec<String>, Usage>>();
+    let verb = verb.to_str().ok_or_else(|| Usage(PLAN_USAGE.to_owned()))?;
+    match verb {
+        "stage" => {
+            let paths = names()?;
+            if paths.is_empty() || paths.len() > 256 {
+                return Err(Usage(PLAN_USAGE.into()));
+            }
+            Ok(PlanAction::Stage { paths })
+        }
+        "unstage" => {
+            let paths = names()?;
+            if paths.is_empty() || paths.len() > 256 {
+                return Err(Usage(PLAN_USAGE.into()));
+            }
+            Ok(PlanAction::Unstage { paths })
+        }
+        "create-branch" => match names()?.as_slice() {
+            [name] => Ok(PlanAction::CreateBranch { name: name.clone() }),
+            _ => Err(Usage(PLAN_USAGE.into())),
+        },
+        "switch-branch" => match names()?.as_slice() {
+            [name] => Ok(PlanAction::SwitchBranch { name: name.clone() }),
+            _ => Err(Usage(PLAN_USAGE.into())),
+        },
+        "merge" | "rebase" | "checkout" => Err(Usage(format!(
+            "plan-action {verb} is not in this build; it arrives with the history-move half. {PLAN_USAGE}"
+        ))),
+        other => Err(Usage(format!("'{other}' is not a plan-action verb. {PLAN_USAGE}"))),
     }
 }
 
@@ -724,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn control_names_its_verbs_and_refuses_the_write_ones_by_name() {
+    fn control_names_its_verbs_and_refuses_the_unbuilt_ones_by_name() {
         use ControlVerb::*;
         for (word, verb) in [
             ("version", Version),
@@ -732,6 +832,7 @@ mod tests {
             ("list-repositories", ListRepositories),
             ("repo-snapshot", RepoSnapshot),
             ("jobs", Jobs),
+            ("ui-snapshot", UiSnapshot),
         ] {
             assert_eq!(parse(&["control", word]).unwrap().command, Command::Control { verb });
         }
@@ -739,13 +840,64 @@ mod tests {
         let parsed = parse(&["-C", "repo", "control", "repo-snapshot"]).unwrap();
         assert_eq!(parsed.directory.as_deref(), Some(std::path::Path::new("repo")));
         assert_eq!(parsed.command, Command::Control { verb: RepoSnapshot });
-        // The write verbs are named as not-in-this-build, not as typos.
-        let refused = parse(&["control", "plan-action"]).unwrap_err();
+        // A verb PRD 13 names and this build does not answer is named as
+        // not-in-this-build, not as a typo.
+        let refused = parse(&["control", "cancel-job", "abc"]).unwrap_err();
+        assert!(refused.0.contains("not in this build"), "{refused}");
+        let refused = parse(&["control", "plan-action", "merge", "main"]).unwrap_err();
         assert!(refused.0.contains("not in this build"), "{refused}");
         let refused = parse(&["control", "frobnicate"]).unwrap_err();
         assert!(refused.0.contains("not a control verb"), "{refused}");
+        let refused = parse(&["control", "plan-action", "frobnicate", "x"]).unwrap_err();
+        assert!(refused.0.contains("not a plan-action verb"), "{refused}");
         assert!(parse(&["control"]).is_err(), "control needs a verb");
-        assert!(parse(&["control", "version", "extra"]).is_err(), "control takes one verb");
+        assert!(parse(&["control", "version", "extra"]).is_err(), "an observe verb takes no argument");
+    }
+
+    #[test]
+    fn plan_action_takes_the_four_window_writes_and_no_raw_git() {
+        let parsed = parse(&["-C", "repo", "control", "plan-action", "stage", "--", "a.txt", "-dash.txt"]).unwrap();
+        assert_eq!(parsed.command, Command::Control {
+            verb: ControlVerb::PlanAction { action: PlanAction::Stage { paths: vec!["a.txt".into(), "-dash.txt".into()] } },
+        });
+        assert_eq!(parse(&["control", "plan-action", "unstage", "b.txt"]).unwrap().command, Command::Control {
+            verb: ControlVerb::PlanAction { action: PlanAction::Unstage { paths: vec!["b.txt".into()] } },
+        });
+        assert_eq!(parse(&["control", "plan-action", "create-branch", "feature/x"]).unwrap().command, Command::Control {
+            verb: ControlVerb::PlanAction { action: PlanAction::CreateBranch { name: "feature/x".into() } },
+        });
+        assert_eq!(parse(&["control", "plan-action", "switch-branch", "main"]).unwrap().command, Command::Control {
+            verb: ControlVerb::PlanAction { action: PlanAction::SwitchBranch { name: "main".into() } },
+        });
+        // No raw Git argument list: an option is refused, not passed through,
+        // and a path that looks like one needs `--`.
+        assert!(parse(&["control", "plan-action", "stage", "-m"]).is_err(), "an option is not a path");
+        assert!(parse(&["control", "plan-action", "stage"]).is_err(), "stage needs a path");
+        assert!(parse(&["control", "plan-action", "create-branch"]).is_err(), "create-branch needs a name");
+        assert!(parse(&["control", "plan-action", "create-branch", "a", "b"]).is_err(), "one name only");
+        // The Git-shaped spellings of the same writes are not accepted here:
+        // `control` speaks the product's verbs, not Git's.
+        assert!(parse(&["control", "plan-action", "switch", "-c", "x"]).is_err());
+        assert!(parse(&["control", "plan-action", "add", "."]).is_err());
+    }
+
+    #[test]
+    fn execute_plan_and_wait_job_take_one_id() {
+        let id = || std::ffi::OsString::from("0123456789abcdef0123456789abcdef");
+        assert_eq!(parse(&["control", "execute-plan", "0123456789abcdef0123456789abcdef"]).unwrap().command, Command::Control {
+            verb: ControlVerb::ExecutePlan { id: id(), confirm_destructive: false },
+        });
+        assert_eq!(parse(&["control", "execute-plan", "--confirm-destructive", "0123456789abcdef0123456789abcdef"]).unwrap().command, Command::Control {
+            verb: ControlVerb::ExecutePlan { id: id(), confirm_destructive: true },
+        });
+        assert_eq!(parse(&["control", "wait-job", "0123456789abcdef0123456789abcdef", "--timeout", "5"]).unwrap().command, Command::Control {
+            verb: ControlVerb::WaitJob { id: id(), timeout: 5 },
+        });
+        assert!(parse(&["control", "execute-plan"]).is_err(), "execute-plan needs an id");
+        assert!(parse(&["control", "execute-plan", "a", "b"]).is_err(), "one id only");
+        assert!(parse(&["control", "wait-job", "a", "--timeout"]).is_err(), "--timeout needs a value");
+        assert!(parse(&["control", "wait-job", "a", "--timeout", "0"]).is_err(), "a timeout is positive");
+        assert!(parse(&["control", "wait-job", "a", "--timeout", "9999"]).is_err(), "and bounded to an hour");
     }
 
     #[test]

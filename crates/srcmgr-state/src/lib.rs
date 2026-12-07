@@ -13,6 +13,6 @@ mod preferences;
 mod tools;
 
 pub use profile::{default_root, write_atomic};
-pub use store::{ProfileStore, SCHEMA_VERSION, StoreError};
+pub use store::{JOB_RING, ProfileStore, SCHEMA_VERSION, StoreError};
 pub use trust::{Grant, TrustError, TrustStore, fingerprint};
 pub use recent::{RECENT_REPOSITORY_LIMIT, RecentRepository};

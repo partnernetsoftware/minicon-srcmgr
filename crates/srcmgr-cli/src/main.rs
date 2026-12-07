@@ -25,6 +25,8 @@ use srcmgr_state::{TrustStore, default_root, fingerprint};
 
 mod args;
 mod control;
+mod control_write;
+mod plan;
 mod text_file;
 mod window_backend;
 mod clone_cleanup;
@@ -69,19 +71,6 @@ enum Refusal {
     Failed(String),
 }
 
-fn observe(verb: args::ControlVerb) -> control::Observe {
-    use args::ControlVerb as V;
-    use control::Observe as O;
-    match verb {
-        V::Version => O::Version,
-        V::Capabilities => O::Capabilities,
-        V::ListRepositories => O::ListRepositories,
-        V::RepoSnapshot => O::RepoSnapshot,
-        V::Jobs => O::Jobs,
-        V::UiSnapshot => O::UiSnapshot,
-    }
-}
-
 impl From<String> for Refusal {
     fn from(message: String) -> Self {
         Refusal::Failed(message)
@@ -119,7 +108,7 @@ fn run(arguments: Vec<OsString>) -> Result<(), Refusal> {
         Command::Log { skip, limit } => log_command(&options, skip, limit)?,
         Command::CheckIgnore { path } => check_ignore_command(&options, &path)?,
         Command::Config { action } => config_command(&options, action)?,
-        Command::Control { verb } => control::run(&options, observe(verb))?,
+        Command::Control { verb } => control::run(&options, verb)?,
     }
     Ok(())
 }
@@ -397,6 +386,10 @@ const MAX_HISTORY_LIMIT: usize = 200;
 /// The interface language. `system` follows the environment once at startup;
 /// `en` and `zh-CN` are explicit and persist across restarts.
 const UI_LOCALE_KEY: &str = "ui.locale";
+/// Whether `control execute-plan` may run a destructive plan at all. Absent
+/// and `refuse` are the same; `allow` is a deliberate act, and the flag
+/// `--confirm-destructive` is still required on every such plan (PRD 13).
+const CONTROL_DESTRUCTIVE_KEY: &str = "control.destructive";
 
 /// The environment's own language preference. Windows has no `LANG` unless the
 /// user set one, so `system` resolves to English there and an explicit choice is
@@ -435,8 +428,8 @@ fn config_command(options: &Options, action: ConfigAction) -> Result<(), String>
     let key = match &action {
         ConfigAction::Get { key } | ConfigAction::Set { key, .. } => key.as_str(),
     };
-    if key != HISTORY_LIMIT_KEY && key != UI_LOCALE_KEY {
-        return Err(format!("unknown setting '{key}'; known keys: {HISTORY_LIMIT_KEY}, {UI_LOCALE_KEY}"));
+    if key != HISTORY_LIMIT_KEY && key != UI_LOCALE_KEY && key != CONTROL_DESTRUCTIVE_KEY {
+        return Err(format!("unknown setting '{key}'; known keys: {HISTORY_LIMIT_KEY}, {UI_LOCALE_KEY}, {CONTROL_DESTRUCTIVE_KEY}"));
     }
     let mut store = open_profile_store(options)?;
     match action {
@@ -450,6 +443,13 @@ fn config_command(options: &Options, action: ConfigAction) -> Result<(), String>
                 let locale = parse_locale(value)?;
                 store.put_setting(&key, locale).map_err(|error| error.to_string())?;
                 println!("{key} = {locale}");
+            } else if key == CONTROL_DESTRUCTIVE_KEY {
+                // Two values and no other: a typo must not read as permission.
+                if value != "refuse" && value != "allow" {
+                    return Err(format!("{CONTROL_DESTRUCTIVE_KEY} is 'refuse' or 'allow'"));
+                }
+                store.put_setting(&key, value).map_err(|error| error.to_string())?;
+                println!("{key} = {value}");
             } else {
                 let limit = parse_history_limit(value)?;
                 store.put_setting(&key, &limit.to_string()).map_err(|error| error.to_string())?;
@@ -547,7 +547,7 @@ fn diff_command(options: &Options, path: &OsStr, staged: bool) -> Result<(), Str
     Ok(())
 }
 
-fn profile_root(options: &Options) -> Result<PathBuf, String> {
+pub(crate) fn profile_root(options: &Options) -> Result<PathBuf, String> {
     options
         .profile
         .clone()
@@ -603,7 +603,7 @@ pub(crate) fn worktree_argument(options: &Options) -> Result<PathBuf, String> {
     Err("not a Git repository (or any parent): no plain .git directory was found from the current directory; pass -C <path>".to_owned())
 }
 
-fn trust_store(options: &Options) -> Result<(PathBuf, TrustStore), String> {
+pub(crate) fn trust_store(options: &Options) -> Result<(PathBuf, TrustStore), String> {
     let path = profile_root(options)?.join(TRUST_FILE);
     let store = TrustStore::open(&path).map_err(|error| error.to_string())?;
     Ok((path, store))
@@ -793,7 +793,7 @@ const BACKEND_GIT: &str = "git";
 
 /// The repository key used for drafts: the canonical `.git` directory, found
 /// from metadata alone so that saving a draft never runs Git.
-fn repository_key(worktree: &Path) -> Result<String, String> {
+pub(crate) fn repository_key(worktree: &Path) -> Result<String, String> {
     let canonical = canonical_worktree(worktree)?;
     let git_dir = git_dir_of(&canonical)?;
     git_dir

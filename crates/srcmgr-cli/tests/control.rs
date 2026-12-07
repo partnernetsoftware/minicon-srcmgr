@@ -236,15 +236,278 @@ fn jobs_is_honest_about_having_none_yet() {
 }
 
 #[test]
-fn the_write_verbs_are_refused_by_name_and_not_as_typos() {
+fn the_unbuilt_write_verbs_are_refused_by_name_and_not_as_typos() {
     let scratch = Scratch::new("write-refused");
-    for verb in ["plan-action", "execute-plan", "wait-job"] {
-        let output = product(&scratch.0, &["control", verb]);
-        assert_eq!(output.status.code(), Some(129), "{verb}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("not in this build"), "{verb}: {stderr}");
-    }
+    // `cancel-job` is a verb PRD 13 names and this build does not answer: it
+    // is named as not-in-this-build, not guessed at as a typo.
+    let output = product(&scratch.0, &["control", "cancel-job", "abc"]);
+    assert_eq!(output.status.code(), Some(129));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not in this build"));
+    // `merge`, `rebase` and `checkout` are plan-action verbs PRD 13 names;
+    // they arrive with the history-move half and are named, not guessed at.
+    let output = product(&scratch.0, &["control", "plan-action", "merge", "main"]);
+    assert_eq!(output.status.code(), Some(129));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not in this build"));
     let output = product(&scratch.0, &["control", "no-such-verb"]);
     assert_eq!(output.status.code(), Some(129));
     assert!(String::from_utf8_lossy(&output.stderr).contains("not a control verb"));
+}
+
+/// Everything a plan/execute/wait round needs: a trusted repository with one
+/// modified file, and the paths to drive it.
+struct Planned {
+    scratch: Scratch,
+    repo: PathBuf,
+    profile: PathBuf,
+}
+
+fn trusted(name: &str) -> Planned {
+    let scratch = Scratch::new(name);
+    let repo = scratch.repository();
+    let profile = scratch.0.join("profile");
+    let output = product(&profile, &["-C", repo.to_str().expect("utf-8"), "trust", "grant"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Planned { scratch, repo, profile }
+}
+
+impl Planned {
+    fn at(&self, arguments: &[&str]) -> Output {
+        let mut all = vec!["-C", self.repo.to_str().expect("utf-8")];
+        all.extend(arguments);
+        product(&self.profile, &all)
+    }
+
+    /// HEAD, the index and the working file, as bytes: what "byte-identical"
+    /// is asserted on.
+    fn state_bytes(&self) -> Vec<u8> {
+        let mut all = git(&self.repo, &["rev-parse", "HEAD"]).stdout;
+        all.extend(fs::read(self.repo.join(".git/index")).expect("index"));
+        all.extend(fs::read(self.repo.join("a.txt")).expect("worktree"));
+        all
+    }
+
+    fn plan_id(&self, output: &Output) -> String {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        value_of(&String::from_utf8_lossy(&output.stdout), "id").expect("a plan id").to_owned()
+    }
+}
+
+#[test]
+fn planaction_lists_the_effects_and_writes_nothing() {
+    let planned = trusted("plan-stage");
+    let before = planned.state_bytes();
+    let output = planned.at(&["control", "plan-action", "stage", "--", "a.txt"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains(SCHEMA), "{text}");
+    assert_eq!(
+        top_level_keys(&output.stdout),
+        ["schema", "id", "verb", "worktree", "trust_fingerprint", "generation", "effects", "risk", "created", "expires"],
+        "{text}"
+    );
+    assert!(value_of(&text, "verb") == Some("stage"), "{text}");
+    assert!(value_of(&text, "risk") == Some("ordinary"), "{text}");
+    let id = value_of(&text, "id").expect("id");
+    assert_eq!(id.len(), 32, "128 bits of entropy as hex: {id}");
+    assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id}");
+    assert!(text.contains(r#""effects": ["#), "the effects are an array: {text}");
+    assert!(text.contains(r#""kind": "stage""#) && text.contains(r#""target": "a.txt""#), "{text}");
+    let created = value_of(&text, "created").and_then(|value| value.parse::<u64>().ok()).expect("created");
+    let expires = value_of(&text, "expires").and_then(|value| value.parse::<u64>().ok()).expect("expires");
+    assert_eq!(expires - created, 60, "sixty seconds, as the window's previews");
+    assert!(!text.contains("one\ntwo"), "a plan carries no file content: {text}");
+    // Two plans for the same request get different ids, or a replayed id
+    // could never be told from a fresh plan.
+    let again = planned.at(&["control", "plan-action", "stage", "--", "a.txt"]);
+    assert_ne!(planned.plan_id(&again), id);
+    assert_eq!(planned.state_bytes(), before, "plan-action writes nothing");
+}
+
+#[test]
+fn planaction_refuses_a_path_the_status_does_not_know() {
+    let planned = trusted("plan-unknown-path");
+    let output = planned.at(&["control", "plan-action", "stage", "--", "no-such.txt"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not a changed path"), "{stderr}");
+    let output = planned.at(&["control", "plan-action", "create-branch", "bad..name"]);
+    assert!(!output.status.success(), "a name Git refuses is refused at plan time");
+}
+
+#[test]
+fn planaction_refuses_an_untrusted_repository_before_git_runs() {
+    let scratch = Scratch::new("plan-untrusted");
+    let repo = scratch.repository();
+    let profile = scratch.0.join("profile");
+    // A Git that leaves a marker when executed. The repository is not
+    // trusted, so it must never run.
+    let marker = scratch.0.join("git-ran");
+    let fake = scratch.0.join("fake-git");
+    #[cfg(windows)]
+    fs::write(&fake, format!("@echo ran>\"{}\"\r\nexit /b 1\r\n", marker.display())).expect("fake git");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display())).expect("fake git");
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_minicon-srcmgr"))
+        .args(["--profile", profile.to_str().expect("utf-8"), "--git", fake.to_str().expect("utf-8"), "-C", repo.to_str().expect("utf-8")])
+        .args(["control", "plan-action", "stage", "--", "a.txt"])
+        .output()
+        .expect("run minicon-srcmgr");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("trust grant"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!marker.exists(), "Git ran for an untrusted repository");
+}
+
+#[test]
+fn executeplan_stages_and_waitjob_reads_the_observed_outcome() {
+    let planned = trusted("execute-stage");
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "stage", "--", "a.txt"]));
+    let output = planned.at(&["control", "execute-plan", &id]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains(SCHEMA), "{text}");
+    assert_eq!(top_level_keys(&output.stdout), ["schema", "job", "state", "label", "outcome"], "{text}");
+    assert!(value_of(&text, "job") == Some(id.as_str()), "{text}");
+    assert!(value_of(&text, "state") == Some("observed"), "{text}");
+    // Observed, not assumed: the index now holds the change.
+    let staged = git(&planned.repo, &["diff", "--cached", "--name-only"]);
+    assert!(String::from_utf8_lossy(&staged.stdout).contains("a.txt"), "the file is staged");
+
+    let output = planned.at(&["control", "wait-job", &id, "--timeout", "2"]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("observed"), "{text}");
+
+    // `jobs` lists it, newest first, with the same state.
+    let output = product(&planned.profile, &["control", "jobs"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains(&format!("\"job\": \"{id}\"")), "{text}");
+    assert!(text.contains("\"state\": \"observed\""), "{text}");
+}
+
+#[test]
+fn executeplan_branches_are_read_back_from_git() {
+    let planned = trusted("execute-branch");
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "create-branch", "feature/x"]));
+    let output = planned.at(&["control", "execute-plan", &id]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("observed"), "{text}");
+    let oid = String::from_utf8_lossy(&git(&planned.repo, &["rev-parse", "refs/heads/feature/x"]).stdout).trim().to_owned();
+    assert!(!oid.is_empty(), "the branch exists");
+    assert!(text.contains(&format!("branch feature/x at {}", &oid[..12])), "the outcome names the object id Git reports: {text}");
+    // HEAD moved to the new branch, which `create-branch` does through
+    // `switch -c`.
+    assert!(String::from_utf8_lossy(&git(&planned.repo, &["branch", "--show-current"]).stdout).trim() == "feature/x");
+
+    // Switching back: the state the plan was bound to is the one after the
+    // branch was created, so this plan is made after, not before.
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "switch-branch", "main"]));
+    let output = planned.at(&["control", "execute-plan", &id]);
+    assert!(value_of(&String::from_utf8_lossy(&output.stdout), "state") == Some("observed"));
+    assert!(String::from_utf8_lossy(&git(&planned.repo, &["branch", "--show-current"]).stdout).trim() == "main");
+}
+
+#[test]
+fn a_plan_is_used_once_and_a_replay_writes_nothing() {
+    let planned = trusted("replay");
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "stage", "--", "a.txt"]));
+    assert!(planned.at(&["control", "execute-plan", &id]).status.success());
+    let after = planned.state_bytes();
+    // Unstage behind the plan's back, so a second run would have something
+    // to do if it were allowed to.
+    assert!(git(&planned.repo, &["reset", "-q", "HEAD", "a.txt"]).status.success());
+    let reset = planned.state_bytes();
+    let output = planned.at(&["control", "execute-plan", &id]);
+    assert_eq!(output.status.code(), Some(1), "a replayed id fails: {:?}", output.status.code());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no plan"), "{stderr}");
+    assert_eq!(planned.state_bytes(), reset, "the replay wrote nothing");
+    assert_ne!(reset, after, "the fixture really did change the repository between the two runs");
+}
+
+#[test]
+fn a_plan_made_before_a_repository_change_is_stale() {
+    let planned = trusted("stale");
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "stage", "--", "a.txt"]));
+    // Anything that changes HEAD, the entries or the index.
+    fs::write(planned.repo.join("b.txt"), "other\n").expect("write");
+    let before = planned.state_bytes();
+    let output = planned.at(&["control", "execute-plan", &id]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("stale") && stderr.contains("repository changed"), "{stderr}");
+    assert_eq!(planned.state_bytes(), before, "a stale plan writes nothing");
+    // And it is still there to be refused again, or to expire: a stale plan
+    // is not consumed, because it was never launched.
+    let output = planned.at(&["control", "execute-plan", &id]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stale"), "refused the same way twice");
+}
+
+#[test]
+fn a_plan_from_another_profile_is_refused() {
+    let planned = trusted("other-profile");
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "stage", "--", "a.txt"]));
+    let other = planned.scratch.0.join("other-profile");
+    let output = Command::new(env!("CARGO_BIN_EXE_minicon-srcmgr"))
+        .args(["--profile", other.to_str().expect("utf-8"), "--git", git_executable().to_str().expect("utf-8"), "control", "execute-plan", &id])
+        .output()
+        .expect("run minicon-srcmgr");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no plan"), "{}", String::from_utf8_lossy(&output.stderr));
+    // The plan is intact under its own profile.
+    assert!(planned.at(&["control", "execute-plan", &id]).status.success());
+}
+
+#[test]
+fn a_plan_whose_trust_was_revoked_is_stale() {
+    let planned = trusted("revoked");
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "stage", "--", "a.txt"]));
+    assert!(planned.at(&["trust", "revoke"]).status.success());
+    let before = planned.state_bytes();
+    let output = planned.at(&["control", "execute-plan", &id]);
+    assert!(!output.status.success(), "the trust gate refuses before the plan is read");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("trust grant"), "{stderr}");
+    assert_eq!(planned.state_bytes(), before);
+}
+
+#[test]
+fn waitjob_names_a_job_it_does_not_know() {
+    let planned = trusted("wait-unknown");
+    let output = planned.at(&["control", "wait-job", &"0".repeat(32)]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no job"));
+    // An id that is not 32 hex digits is a usage error, not a missing job.
+    let output = planned.at(&["control", "execute-plan", "not-an-id"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("32 hex digits"));
+}
+
+#[test]
+fn confirm_destructive_is_refused_unless_the_profile_allows_it() {
+    let planned = trusted("destructive");
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "stage", "--", "a.txt"]));
+    // The flag is for a destructive plan; on an ordinary one it is a mistake
+    // and is refused, with the plan left intact.
+    let output = planned.at(&["control", "execute-plan", "--confirm-destructive", &id]);
+    assert_eq!(output.status.code(), Some(1), "{:?}", output.status.code());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not destructive"), "{}", String::from_utf8_lossy(&output.stderr));
+    // `control.destructive` is `refuse` unless set: nothing in the profile
+    // says `allow`, and the flag alone never opens the gate.
+    let setting = product(&planned.profile, &["config", "get", "control.destructive"]);
+    assert!(String::from_utf8_lossy(&setting.stdout).trim() == "unset", "absent by default: {}", String::from_utf8_lossy(&setting.stdout));
+    // The plan still runs without the flag, because it is ordinary.
+    assert!(planned.at(&["control", "execute-plan", &id]).status.success());
+    // Setting it is a deliberate act with two values; a typo is not permission.
+    let typo = product(&planned.profile, &["config", "set", "control.destructive", "alow"]);
+    assert!(!typo.status.success(), "a misspelt value is refused");
+    let setting = product(&planned.profile, &["config", "get", "control.destructive"]);
+    assert!(String::from_utf8_lossy(&setting.stdout).trim() == "unset", "the refusal wrote nothing: {}", String::from_utf8_lossy(&setting.stdout));
+    assert!(product(&planned.profile, &["config", "set", "control.destructive", "allow"]).status.success());
+    let setting = product(&planned.profile, &["config", "get", "control.destructive"]);
+    assert!(String::from_utf8_lossy(&setting.stdout).trim() == "allow", "{}", String::from_utf8_lossy(&setting.stdout));
 }

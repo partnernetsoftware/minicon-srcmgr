@@ -1,7 +1,9 @@
 # 0.2.3 the control surface
 
-Status: `[-]` in progress. S1, the observe verbs, is built and verified; the
-write half (S2-S4) is not started. The workspace version is **0.2.2**.
+Status: `[-]` in progress. The observe verbs and the plan/execute/wait chain
+for `stage`, `unstage`, `create-branch` and `switch-branch` are built and
+verified. Not started: `commit` through a plan, the destructive class with a
+real destructive verb, and `cancel-job`. The workspace version is **0.2.2**.
 
 ## Why this version exists
 
@@ -120,10 +122,10 @@ take keys.
 | Case | Required outcome | State |
 |---|---|---|
 | K1 · observe | Each read verb emits one document with the schema string and the pinned field set | `[v]` `crates/srcmgr-cli/tests/control.rs` pins the field set of `version`, `capabilities`, `list-repositories` and `repo-snapshot`, shows an unfinished merge with its unmerged path, and proves with a marker-writing Git that `repo-snapshot` refuses an untrusted repository before Git runs |
-| K2 · plan | A plan lists exactly the effects its apply performs; nothing is written at plan time | `[_]` |
-| K3 · execute | Stale, replayed and foreign-instance plans are refused without a write; a job records the observed outcome | `[_]` |
-| K4 · destructive | A destructive plan needs the setting and the flag; default refuses | `[_]` |
-| K5 · gate | No `control` verb reaches repository Git on an untrusted repository | `[-]` Proven for `repo-snapshot`, the only observe verb that touches a repository; the write verbs join when they exist |
+| K2 · plan | A plan lists exactly the effects its apply performs; nothing is written at plan time | `[v]` `crates/srcmgr-cli/tests/control.rs`: the plan document's field set is pinned (`schema, id, verb, worktree, trust_fingerprint, generation, effects, risk, created, expires`); HEAD, index and working file are byte-identical after `plan-action`; two plans for one request get different ids; a path the status does not know and a name Git refuses are refused at plan time |
+| K3 · execute | Stale, replayed and foreign-instance plans are refused without a write; a job records the observed outcome | `[v]` the same file, for `stage`, `create-branch` and `switch-branch`: `execute-plan` ends `observed` with the file staged, asserted with `git diff --cached`; a branch plan's outcome names the object id `git rev-parse` reports; a replayed id exits 1 and writes nothing; a plan made before a repository change is refused as stale, twice, and is not consumed; a plan under another profile is refused and intact under its own; revoked trust refuses before the plan is read; `wait-job` and `jobs` return the recorded state. `commit` is not planned yet, and `unknown` is reasoned, not exercised |
+| K4 · destructive | A destructive plan needs the setting and the flag; default refuses | `[-]` The gate is built and its refusals are pinned: `--confirm-destructive` on an ordinary plan is refused with the plan left intact; `control.destructive` is `unset` by default; `config set` accepts only `refuse` or `allow` and a misspelt value writes nothing. Not proven: a destructive plan needing both, because this build has no destructive verb. It is proven when the history moves of [0.2.4](plan-0.2.4.md) bring one |
+| K5 · gate | No `control` verb reaches repository Git on an untrusted repository | `[v]` Every `control` verb that touches a repository (`repo-snapshot`, `plan-action`, `execute-plan`) passes `open_trusted`; the marker-writing Git never runs for an untrusted repository in any of them |
 
 ## Selected verification and stopping
 
@@ -171,3 +173,56 @@ The first round built S1; the record follows.
   appears for an untrusted repository.
 - **Open.** S2 `plan-action`, S3 `execute-plan` and `wait-job`, S4 the
   destructive class. `jobs` records nothing yet.
+
+### 2026-12-07 · plan, execute and wait for four writes
+
+- **Built.** `control plan-action stage|unstage [--] <path>...` and
+  `create-branch|switch-branch <name>`, `control execute-plan <id>` and
+  `control wait-job <id> [--timeout <s>]`, in `crates/srcmgr-cli/src/plan.rs`
+  (the record and its encoding) and `control_write.rs` (the verbs). Plans and
+  jobs are rows in the schema-1 settings table under `control.plan.v1.<id>`
+  and `control.job.v1.<id>`; the ring holds 256 jobs.
+- **The same gate, the same functions.** A plan is the window's `Prepared`
+  made durable. `plan-action` calls `open_trusted`, refuses an unfinished
+  operation, and binds the plan to the trust fingerprint and to
+  `confirmation::state`, the hash of HEAD, the entries and the index that the
+  window's own confirmations compare. `execute-plan` re-reads all of it before
+  a job record exists, and then runs the same `srcmgr_git` functions the
+  window runs. Nothing was added in front of Git that the window does not also
+  do.
+- **The outcome is observed, not inferred.** After the apply the state hash
+  is taken again. Changed after a success is `observed`. Unchanged after an
+  error is `refused`. Anything else, including a success that changed nothing
+  and an error followed by a change, is `unknown`, which no caller may read as
+  success. This is the PRD 13 rule that an unknown result is never converted,
+  done by reading the repository rather than by trusting an exit code.
+- **One transaction spends the plan and records the job.**
+  `consume_plan_as_job` deletes the plan and inserts the job in one SQLite
+  transaction, so a spent plan always has a record and a record always
+  corresponds to a plan that can never be replayed.
+- **What "another instance" means for a command line.** PRD 13 says a plan
+  from another instance is refused and that a process restart invalidates
+  plans. Here every verb is its own process, so read literally no plan could
+  ever be executed. The plan is therefore bound to a digest of the canonical
+  profile root, which is the one thing that distinguishes two automation
+  contexts on one machine: a plan made under one profile is not found under
+  another. Its life is bounded by the sixty-second expiry instead of by a
+  restart. PRD 13's owner text now says this.
+- **A field the document was missing.** The first fixture run failed on the
+  field set: the plan document had no `schema` key, because it was built
+  directly and not through the envelope every other control document uses.
+  The pinned field set caught it before a reader could.
+- **`control.destructive` joins `config`.** The key accepts `refuse` or
+  `allow` and nothing else; a misspelt value is refused and writes nothing.
+  It is `unset` by default, and `--confirm-destructive` on an ordinary plan is
+  itself refused, with the plan left intact.
+- **Evidence.** `cargo test -p srcmgr-cli --test control`: 19 passed, eleven
+  of them new. `cargo test --workspace` with the fixture Git: 45 suites, 497
+  passed, 0 failed. `cargo clippy --workspace --all-targets`: clean. One
+  manual round on a scratch repository read every document as a reader would.
+- **Open.** `commit` is not planned: it carries the draft and the pending
+  intent of PRD 13's commit journal and lands as its own group. No destructive
+  verb exists in this build, so K4's positive case waits for
+  [0.2.4](plan-0.2.4.md). `cancel-job` is refused by name. `unknown` is
+  reasoned and not exercised: making a real Git fail after moving a ref is
+  not something a fixture can do honestly.

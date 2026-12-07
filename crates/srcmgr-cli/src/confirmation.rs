@@ -75,7 +75,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// A conservative freshness guard. A harmless index rewrite may invalidate a
 /// preview; it must never cause a broader action to run.
-fn state(session: &Session, guard_worktree: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn state(session: &Session, guard_worktree: bool) -> Result<Vec<u8>, String> {
     let snapshot = srcmgr_git::read_status(
         &session.installation,
         &session.identity,

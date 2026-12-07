@@ -202,6 +202,88 @@ impl ProfileStore {
         Ok(())
     }
 
+    /// Stores one control plan under `control.plan.v1.<id>`. The id is the
+    /// caller's unpredictable token; the body holds no credential, patch body
+    /// or raw helper output (PRD 13).
+    pub fn put_plan(&mut self, id: &str, body: &str) -> Result<(), StoreError> {
+        self.put_setting(&plan_key(id), body)
+    }
+
+    /// Reads one plan inside its bound, so an oversized record is refused
+    /// rather than materialised.
+    pub fn plan(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.get_setting_bounded(&plan_key(id), MAX_CONTROL_RECORD)
+    }
+
+    /// Consumes a plan and records the job that launched it, in one
+    /// transaction. A crash between the two is impossible: either both are
+    /// durable or neither, so a consumed plan always has a job record and a
+    /// job record always corresponds to a plan that can never be replayed.
+    pub fn consume_plan_as_job(&mut self, id: &str, job: &str) -> Result<bool, StoreError> {
+        if job.len() > MAX_CONTROL_RECORD {
+            return Err(StoreError::InvalidMetadata);
+        }
+        let transaction = self.connection.transaction()?;
+        let removed = transaction.execute("DELETE FROM settings WHERE key = ?1", [plan_key(id)])?;
+        if removed != 1 {
+            return Ok(false);
+        }
+        transaction.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (job_key(id), job),
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Replaces a job's record with its next state.
+    pub fn put_job(&mut self, id: &str, job: &str) -> Result<(), StoreError> {
+        if job.len() > MAX_CONTROL_RECORD {
+            return Err(StoreError::InvalidMetadata);
+        }
+        self.put_setting(&job_key(id), job)
+    }
+
+    pub fn job(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.get_setting_bounded(&job_key(id), MAX_CONTROL_RECORD)
+    }
+
+    /// Every job, newest first, each as its id and body. A body beyond the
+    /// bound is filtered inside SQLite and never read; its record stays intact.
+    pub fn jobs(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT key, value FROM settings
+             WHERE key LIKE 'control.job.v1.%' AND length(CAST(value AS BLOB)) <= ?1 ORDER BY rowid DESC",
+        )?;
+        let rows = statement.query_map([MAX_CONTROL_RECORD as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter()
+            .filter_map(|(key, body)| key.strip_prefix("control.job.v1.").map(|id| (id.to_owned(), body)))
+            .collect())
+    }
+
+    /// Keeps the most recent jobs and evicts the rest. Order is insertion
+    /// order: updating a job's state does not move it, because the conflict
+    /// clause updates the row in place, so the ring is by when a job started.
+    pub fn trim_jobs(&mut self, ring: usize) -> Result<(), StoreError> {
+        let transaction = self.connection.transaction()?;
+        let stale: Vec<String> = {
+            let mut statement = transaction.prepare(
+                "SELECT key FROM settings WHERE key LIKE 'control.job.v1.%' ORDER BY rowid DESC LIMIT -1 OFFSET ?1",
+            )?;
+            let keys = statement.query_map([ring as i64], |row| row.get::<_, String>(0))?;
+            keys.collect::<Result<_, _>>()?
+        };
+        for key in stale {
+            transaction.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+
     /// Stores (or replaces) a per-profile setting.
     pub fn put_setting(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
         let transaction = self.connection.transaction()?;
@@ -287,4 +369,19 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(())
+}
+
+/// The bound on one plan or job record. A plan names paths and refs; it never
+/// carries file content, so a few kilobytes is generous and a record beyond it
+/// is not one of ours.
+const MAX_CONTROL_RECORD: usize = 64 * 1024;
+/// Jobs kept per profile (PRD 13).
+pub const JOB_RING: usize = 256;
+
+fn plan_key(id: &str) -> String {
+    format!("control.plan.v1.{id}")
+}
+
+fn job_key(id: &str) -> String {
+    format!("control.job.v1.{id}")
 }

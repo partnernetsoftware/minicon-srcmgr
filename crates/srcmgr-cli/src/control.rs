@@ -5,7 +5,8 @@
 //! `"schema": "minicon-srcmgr.control/1"`, or an error document and a non-zero
 //! exit. The observe verbs open the profile, do their work and exit.
 //! `ui-snapshot` is the exception: it asks a running `gui --control` window
-//! over the local endpoint and prints what the window answers.
+//! over the local endpoint and prints what the window answers. The write
+//! verbs live in [`super::control_write`].
 //!
 //! Field names are `&'static str` because the schema is fixed and pinned by a
 //! fixture per verb; a field that varies carries a varying *value*, never a
@@ -18,48 +19,36 @@ use minicon_platform::ipc::{IpcEndpoint, NativeStream};
 use srcmgr_domain::{Capability, CapabilityState, Generation, HeadState, VcsBackend};
 use srcmgr_git::MINIMUM_GIT;
 
-use crate::Options;
+use crate::{Options, args::ControlVerb};
 
 /// The schema string every control document carries.
 pub const SCHEMA: &str = "minicon-srcmgr.control/1";
 
-/// The observe verbs, parsed by `args`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Observe {
-    Version,
-    Capabilities,
-    ListRepositories,
-    RepoSnapshot,
-    Jobs,
-    UiSnapshot,
-}
-
 /// One control verb, run to completion.
-pub fn run(options: &Options, observe: Observe) -> Result<(), String> {
-    if observe == Observe::UiSnapshot {
-        // Printed by the window, framed and forwarded; not built here.
-        return ui_snapshot();
+pub fn run(options: &Options, verb: ControlVerb) -> Result<(), String> {
+    match verb {
+        ControlVerb::Version => print(version()),
+        ControlVerb::Capabilities => print(capabilities(options)?),
+        ControlVerb::ListRepositories => print(list_repositories(options)?),
+        ControlVerb::RepoSnapshot => print(repo_snapshot(options)?),
+        ControlVerb::Jobs => print(super::control_write::jobs(options)?),
+        ControlVerb::UiSnapshot => ui_snapshot(),
+        ControlVerb::PlanAction { action } => print(super::control_write::plan_action(options, action)?),
+        ControlVerb::ExecutePlan { id, confirm_destructive } => {
+            print(super::control_write::execute_plan(options, &id, confirm_destructive)?)
+        }
+        ControlVerb::WaitJob { id, timeout } => print(super::control_write::wait_job(options, &id, timeout)?),
     }
-    let document = match observe {
-        Observe::Version => version(),
-        Observe::Capabilities => capabilities(options)?,
-        Observe::ListRepositories => list_repositories(options)?,
-        Observe::RepoSnapshot => repo_snapshot(options)?,
-        Observe::Jobs => jobs(options)?,
-        Observe::UiSnapshot => unreachable!("answered above"),
-    };
-    print(document)
 }
 
 /// Wraps a document body in the envelope every verb shares.
-fn envelope(body: Vec<(&'static str, JsonValue)>) -> JsonValue {
+pub(super) fn envelope(body: Vec<(&'static str, JsonValue)>) -> JsonValue {
     let mut fields = vec![("schema", SCHEMA.into())];
     fields.extend(body);
     JsonValue::Object(fields)
 }
 
-fn print(document: JsonValue) -> Result<(), String> {
-    use std::io::Write;
+pub(super) fn print(document: JsonValue) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
     let mut bytes = json::to_vec_pretty(&document);
     bytes.push(b'\n');
@@ -180,13 +169,6 @@ fn repo_snapshot(options: &Options) -> Result<JsonValue, String> {
         ("unreadable", json::nullable(operation.unreadable)),
         ("pending_job", job),
     ]))
-}
-
-/// Jobs recorded in the profile, newest first. S1 records none yet, so the
-/// list is honest and empty until S3 writes one.
-fn jobs(options: &Options) -> Result<JsonValue, String> {
-    let _store = crate::open_profile_store(options)?;
-    Ok(envelope(vec![("jobs", JsonValue::Array(Vec::new()))]))
 }
 
 /// The endpoint the window listens on. Must equal the window's own name; a
