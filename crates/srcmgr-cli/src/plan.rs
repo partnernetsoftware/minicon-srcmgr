@@ -54,6 +54,12 @@ pub enum Action {
     /// the plan's effects can name them; they are not re-checked at execution,
     /// where the index binding is.
     Commit { files: Vec<String> },
+    /// Create a tag at HEAD. `annotated` says whether it carries a message,
+    /// which is bound by digest as a commit's is.
+    CreateTag { name: String, annotated: bool },
+    /// Delete a local tag. Destructive: a tag has no reflog, so the name's
+    /// reachability is the only thing keeping a tag object alive.
+    DeleteTag { name: String },
 }
 
 impl Action {
@@ -64,13 +70,20 @@ impl Action {
             Action::CreateBranch { .. } => "create-branch",
             Action::SwitchBranch { .. } => "switch-branch",
             Action::Commit { .. } => "commit",
+            Action::CreateTag { .. } => "create-tag",
+            Action::DeleteTag { .. } => "delete-tag",
         }
     }
 
-    /// The risk class of this action under PRD 13: these move the index or
-    /// a ref forward and lose nothing that history does not keep.
+    /// The risk class of this action under PRD 13. Stage, unstage, the
+    /// branches and a commit move the index or a ref forward and lose
+    /// nothing that history does not keep. Deleting a tag loses the only
+    /// reference to a tag object, which has no reflog to come back from.
     pub fn risk(&self) -> Risk {
-        Risk::Ordinary
+        match self {
+            Action::DeleteTag { .. } => Risk::Destructive,
+            _ => Risk::Ordinary,
+        }
     }
 
     /// A short, redacted label for a job record: the verb and a count or name.
@@ -79,6 +92,7 @@ impl Action {
             Action::Stage { paths } | Action::Unstage { paths } => format!("{} {} path(s)", self.verb(), paths.len()),
             Action::CreateBranch { name } | Action::SwitchBranch { name } => format!("{} {name}", self.verb()),
             Action::Commit { files } => format!("commit {} file(s)", files.len()),
+            Action::CreateTag { name, .. } | Action::DeleteTag { name } => format!("{} {name}", self.verb()),
         }
     }
 
@@ -91,6 +105,8 @@ impl Action {
             Action::CreateBranch { name } => vec![effect("create-branch", name)],
             Action::SwitchBranch { name } => vec![effect("switch-branch", name)],
             Action::Commit { files } => files.iter().map(|path| effect("commit", path)).collect(),
+            Action::CreateTag { name, annotated } => vec![effect(if *annotated { "create-annotated-tag" } else { "create-tag" }, name)],
+            Action::DeleteTag { name } => vec![effect("delete-tag", name)],
         }
     }
 }
@@ -195,6 +211,15 @@ pub fn encode(plan: &Plan) -> String {
             fields.push("commit".to_owned());
             fields.extend(files.iter().cloned());
         }
+        Action::CreateTag { name, annotated } => {
+            fields.push("create-tag".to_owned());
+            fields.push(if *annotated { "a".to_owned() } else { "l".to_owned() });
+            fields.push(name.clone());
+        }
+        Action::DeleteTag { name } => {
+            fields.push("delete-tag".to_owned());
+            fields.push(name.clone());
+        }
     }
     fields.join("\t")
 }
@@ -213,9 +238,13 @@ pub fn decode(id: &str, body: &str) -> Option<Plan> {
     let created = fields[0].parse::<u64>().ok()?;
     let (worktree, fingerprint, state, instance, subject) =
         (fields[1].to_owned(), fields[2].to_owned(), fields[3].to_owned(), fields[4].to_owned(), fields[5].to_owned());
-    // The subject is a digest or empty: an action with nothing to bind says
-    // so with an empty field rather than by omitting it.
-    if !is_hex(&fingerprint, 64) || !is_hex(&state, 64) || !is_hex(&instance, 64) || !(subject.is_empty() || is_hex(&subject, 64)) || id.len() != 32 || !is_hex(id, 32) {
+    // The subject is a digest, an object id, or empty: an action with
+    // nothing to bind says so with an empty field rather than by omitting it.
+    // A digest is 64 hex digits; an object id is the 40 Git reports for SHA-1.
+    if !is_hex(&fingerprint, 64) || !is_hex(&state, 64) || !is_hex(&instance, 64)
+        || !(subject.is_empty() || is_hex(&subject, 64) || is_hex(&subject, 40))
+        || id.len() != 32 || !is_hex(id, 32)
+    {
         return None;
     }
     let arguments = &fields[7..];
@@ -228,6 +257,10 @@ pub fn decode(id: &str, body: &str) -> Option<Plan> {
         "create-branch" if arguments.len() == 1 => Action::CreateBranch { name: arguments[0].to_owned() },
         "switch-branch" if arguments.len() == 1 => Action::SwitchBranch { name: arguments[0].to_owned() },
         "commit" if !arguments.is_empty() => Action::Commit { files: arguments.iter().map(|p| (*p).to_owned()).collect() },
+        "create-tag" if matches!(arguments, ["a" | "l", _]) => {
+            Action::CreateTag { annotated: arguments[0] == "a", name: arguments[1].to_owned() }
+        }
+        "delete-tag" if arguments.len() == 1 => Action::DeleteTag { name: arguments[0].to_owned() },
         _ => return None,
     };
     Some(Plan {
@@ -299,6 +332,9 @@ mod tests {
             Action::CreateBranch { name: "feature/z".into() },
             Action::SwitchBranch { name: "main".into() },
             Action::Commit { files: vec!["a.txt".into(), "src/b.rs".into()] },
+            Action::CreateTag { name: "v1".into(), annotated: false },
+            Action::CreateTag { name: "v2".into(), annotated: true },
+            Action::DeleteTag { name: "v0".into() },
         ] {
             let original = Plan { action, ..plan() };
             assert_eq!(decode(&original.id, &encode(&original)), Some(original));

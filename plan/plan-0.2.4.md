@@ -1,6 +1,9 @@
 # 0.2.4 history moves
 
-Status: `[_]` planned, not started. The workspace version stays **0.2.1** until this version's work begins. The owner kept the 0.2 minor open and moved the whole of the planned 0.3.0 scope into it, so this version is every ref and commit move the product has not built yet: rename, tags, cherry-pick, revert, reset and amend. It is sequenced after the Git-compatible command line ([0.2.2](plan-0.2.2.md)) and the `control` surface ([0.2.3](plan-0.2.3.md)), because each new verb there is written once, in both spellings.
+Status: `[-]` in progress. Tags are built in the Git layer, the command line
+and the `control` plan; cherry-pick, revert, reset, amend and the window's
+tags panel are not started. The workspace version is **0.2.2** until this
+version's work is released. The owner kept the 0.2 minor open and moved the whole of the planned 0.3.0 scope into it, so this version is every ref and commit move the product has not built yet: rename, tags, cherry-pick, revert, reset and amend. It is sequenced after the Git-compatible command line ([0.2.2](plan-0.2.2.md)) and the `control` surface ([0.2.3](plan-0.2.3.md)), because each new verb there is written once, in both spellings.
 
 ## Why this is 0.2.4 and not 0.3.0
 
@@ -136,7 +139,7 @@ side once T1 has landed; `workspace.rs` key routing stays with one integrator.
 
 | Case | Required outcome | State |
 |---|---|---|
-| R1 · refs | Branch rename and tag create/delete are reviewed, ticketed and read back | `[_]` |
+| R1 · refs | Branch rename and tag create/delete are reviewed, ticketed and read back | `[-]` Tags: built and verified in `srcmgr-git` (`crates/srcmgr-git/tests/tags_fixture.rs`, 9), through the CLI in Git's spelling (`crates/srcmgr-cli/tests/tags_m1.rs`, 7) and through a plan (`control.rs`); every create and delete is read back with `git for-each-ref`. Branch rename was delivered with 0.2.2. Not built: the window's `T` tags panel and `r` rename key, whose review is the ticket the plan already is |
 | R2 · pick/revert | One commit is picked or reverted; conflicts name the paths | `[_]` |
 | R3 · reset | soft, mixed and hard all list the commits they make unreachable | `[_]` |
 | R4 · reset refusal | A hard reset over tracked changes refuses and writes nothing | `[_]` |
@@ -176,3 +179,54 @@ Nothing built yet. The first round starts with T1 and writes down the fixture
 graph it will use before writing the helper: one branch with an upstream, one
 annotated tag, a second branch carrying one commit to pick, and a tip that can be
 amended twice.
+
+### 2026-12-07 · tags, in all three spellings
+
+- **Measured first.** On Git 2.47: `tag` with no tags exits 0 with no output;
+  `tag -d nope` exits 1; a duplicate, a bad name and an annotated tag without
+  an identity exit 128; an unknown option exits 129. `-m` alone makes an
+  annotated tag, options come in any order, `-a` without `-m` opens an editor,
+  and `tag -d` with no name deletes nothing and exits 0. The product follows
+  all of it except the last two: it has no editor, and a delete that names
+  nothing is called a mistake rather than a no-op.
+- **Built.** `srcmgr-git::tags`: `list_tags` through `for-each-ref`, so the
+  list says for each tag whether it is a commit or a tag object;
+  `create_tag` and `delete_tag` in the shape `rename_branch` set, with the
+  job record around the mutation and the result read back. `create_tag`
+  refuses a name that exists, with the existing value still in place, and an
+  annotated tag without a committer identity, by name. The name is checked
+  as the full ref `refs/tags/<name>`, not with `--branch`, which admits forms
+  a tag does not.
+- **Three spellings, one write.** `tag` on the command line in Git's own;
+  `control plan-action create-tag` and `delete-tag`. The tag plan is bound to
+  what it acts on, because the repository state hash does not cover tags: an
+  annotated tag to the digest of its message, a deletion to the object the
+  name points at. A tag moved under the plan is refused with the recreated
+  tag untouched.
+- **The destructive class has its verb.** Deleting a tag loses the only
+  reference to a tag object, which has no reflog. `delete-tag` is the first
+  plan with `risk: destructive`, and [0.2.3](plan-0.2.3.md)'s K4 is proven on
+  it: neither the flag alone nor the setting alone runs it, both do, and the
+  refusals leave the plan unspent.
+- **Two defects of mine that the fixtures caught.** The `plan-action` parser
+  treated the word after `-m` as an operand, so a message of two words was a
+  usage error; `-m` now takes the next word whole. And a plan's `subject` was
+  validated as a 64-digit digest when a tag's target is a 40-digit object id,
+  so every delete plan decoded as malformed.
+- **A fixture that could not be written honestly.** "An annotated tag needs
+  an identity" is a property of Git's view of the committer. The product's
+  runner removes `GIT_CONFIG`, `_PARAMETERS` and `_COUNT` from Git's
+  environment, so a repository cannot inject through them, which also means
+  a test in the product's own process cannot hide the developer's global
+  identity that way; and the workspace forbids `unsafe`, which edition 2024
+  needs for `set_var`. Pointing `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM`
+  at an empty file in a **child** process does it: the runner leaves those
+  two alone, because they only name files, and `git var
+  GIT_COMMITTER_IDENT` exits 128. The case lives in the CLI fixture as a
+  result, not in the Git-layer one.
+- **Evidence.** `cargo test -p srcmgr-git --test tags_fixture`: 9 passed;
+  `cargo test -p srcmgr-cli --test tags_m1`: 7 passed; `--test control`: 26
+  passed, three new. `cargo test --workspace` with the fixture Git: 47 suites,
+  522 passed, 0 failed. clippy clean.
+- **Open.** The window's `T` tags panel and `r` rename key; T1's branch
+  side; cherry-pick, revert, reset and amend.

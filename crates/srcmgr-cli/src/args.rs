@@ -58,6 +58,8 @@ pub enum Command {
     Diff { staged: bool, path: OsString },
     /// `branch [--list] | -m [<old>] <new> | create <name> | switch <name>`
     Branch { action: BranchAction },
+    /// `tag [--list] | tag <name> [<commit>] | tag -a <name> -m <message> [<commit>] | tag -d <name>`
+    Tag { action: TagAction },
     /// `remote list|tracking [--json] | add|set-url|rename|remove ... [--yes]`
     Remote { action: RemoteAction },
     /// `fetch [--json] <remote>`
@@ -114,6 +116,10 @@ pub enum PlanAction {
     /// Commit the index with `text`. A plan is executed by another process,
     /// so the message is given here and never read from a draft.
     Commit { text: String },
+    /// Create a tag at HEAD; `message` makes it annotated.
+    CreateTag { name: String, message: Option<String> },
+    /// Delete a local tag. Destructive under PRD 13.
+    DeleteTag { name: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +148,22 @@ pub enum BranchAction {
     Rename { old: Option<String>, new: String },
     Create(String),
     Switch(String),
+}
+
+/// `tag`: list, create (lightweight or annotated) and delete, in Git's
+/// spelling. Measured on 2.47: `-m` alone makes an annotated tag, options
+/// come in any order, `-a` without `-m` opens an editor and `tag -d` with no
+/// name deletes nothing and exits 0. The product has no editor and refuses
+/// a delete that names nothing, since that is a mistake and not a no-op.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TagAction {
+    List,
+    /// `tag <name> [<commit>]`: the tag points at the commit.
+    Create { name: String, target: Option<String> },
+    /// `tag -a <name> -m <message> [<commit>]`, or the same without `-a`.
+    Annotate { name: String, message: String, target: Option<String> },
+    /// `tag -d <name>`
+    Delete(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,6 +258,7 @@ where
         },
         "diff" => diff(rest)?,
         "branch" => branch(rest)?,
+        "tag" => tag(rest)?,
         "remote" => remote(rest)?,
         "fetch" => fetch(rest)?,
         "clone" => clone(rest)?,
@@ -440,6 +463,54 @@ fn branch(words: &[OsString]) -> Result<Command, Usage> {
     }
 }
 
+fn tag(words: &[OsString]) -> Result<Command, Usage> {
+    const USAGE_LINE: &str = "tag [--list] | tag <name> [<commit>] | tag -a <name> -m <message> [<commit>] | tag -d <name>";
+    let words: Vec<&str> = words.iter().map(|word| word.to_str()).collect::<Option<_>>().ok_or_else(|| Usage(USAGE_LINE.into()))?;
+    let mut annotate = false;
+    let mut delete = false;
+    let mut message = None;
+    let mut plain = Vec::new();
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+        match word {
+            "-a" | "--annotate" => annotate = true,
+            "-d" | "--delete" => delete = true,
+            "-m" | "--message" => {
+                index += 1;
+                message = Some(words.get(index).ok_or_else(|| Usage("-m needs a message".into()))?);
+            }
+            "-l" | "--list" => {}
+            first if first.starts_with('-') => {
+                return Err(Usage(format!("unknown option '{first}' for tag; supported: --list, -a, -m <message>, -d")));
+            }
+            _ => plain.push(word),
+        }
+        index += 1;
+    }
+    let action = if delete {
+        match (plain.as_slice(), message, annotate) {
+            ([name], None, false) => TagAction::Delete((*name).to_owned()),
+            _ => return Err(Usage("tag -d <name>".into())),
+        }
+    } else if message.is_some() || annotate {
+        match (plain.as_slice(), message) {
+            ([name], Some(message)) => TagAction::Annotate { name: (*name).to_owned(), message: (*message).to_owned(), target: None },
+            ([name, target], Some(message)) => TagAction::Annotate { name: (*name).to_owned(), message: (*message).to_owned(), target: Some((*target).to_owned()) },
+            _ => return Err(Usage("tag -a <name> -m <message> [<commit>]".into())),
+        }
+    } else {
+        match plain.as_slice() {
+            // `git tag` and `git tag --list` are the same command.
+            [] => TagAction::List,
+            [name] => TagAction::Create { name: (*name).to_owned(), target: None },
+            [name, target] => TagAction::Create { name: (*name).to_owned(), target: Some((*target).to_owned()) },
+            _ => return Err(Usage(USAGE_LINE.into())),
+        }
+    };
+    Ok(Command::Tag { action })
+}
+
 fn remote(words: &[OsString]) -> Result<Command, Usage> {
     let mut json = false;
     let mut yes = false;
@@ -597,6 +668,7 @@ Commands (git spelling first; SrcMgr verbs keep their own names):
    unstage     remove literal paths from the index
    commit      record the staged index
    branch      list, rename, create or switch branches
+   tag         list, create or delete local tags
    log         list commits
    diff        show one path's changes
    clone       clone a repository (checkout deferred)
@@ -610,7 +682,7 @@ Commands (git spelling first; SrcMgr verbs keep their own names):
    config      get or set a SrcMgr preference
    trust       grant or revoke repository trust
    gui         open the workspace window
-   control     the management surface: version, capabilities, list-repositories, repo-snapshot, jobs
+   control     the management surface: version, capabilities, list-repositories, repo-snapshot, jobs, plan-action, execute-plan, wait-job
 
 'minicon-srcmgr <command> -h' prints that command's options.";
 const USAGE_SHORT: &str = "run 'minicon-srcmgr -h' for the command list.";
@@ -623,7 +695,7 @@ const REPLACED_HISTORY: &str = "'history' was removed; use 'log'. Example: minic
 const REPLACED_SETTING: &str = "'setting' was removed; use 'config'. Example: minicon-srcmgr config get history.limit";
 const REPLACED_IGNORE: &str = "'ignore' was removed; use 'check-ignore'. Example: minicon-srcmgr check-ignore -C <path> -- <path>";
 const CONTROL_USAGE: &str = "control version | capabilities | list-repositories | repo-snapshot | jobs | ui-snapshot | plan-action <verb> [--] <args> | execute-plan <id> [--confirm-destructive] | wait-job <id> [--timeout <s>] | cancel-job";
-const PLAN_USAGE: &str = "plan-action stage|unstage [--] <path>... | plan-action create-branch|switch-branch <name> | plan-action commit -m <message>";
+const PLAN_USAGE: &str = "plan-action stage|unstage [--] <path>... | plan-action create-branch|switch-branch <name> | plan-action commit -m <message> | plan-action create-tag [-m <message>] <name> | plan-action delete-tag <name>";
 const EXECUTE_USAGE: &str = "execute-plan <id> [--confirm-destructive]";
 const WAIT_USAGE: &str = "wait-job <id> [--timeout <seconds>]";
 
@@ -697,9 +769,33 @@ fn plan_action(words: &[OsString]) -> Result<PlanAction, Usage> {
         return Err(Usage(PLAN_USAGE.into()));
     };
     let verb = verb.to_str().ok_or_else(|| Usage(PLAN_USAGE.to_owned()))?;
-    let (options, operands) = split(rest);
-    if !options.is_empty() && verb != "commit" {
-        return Err(Usage(format!("plan-action {verb} takes no option; write -- before paths. {PLAN_USAGE}")));
+    // `-m` takes the next word as its value, whatever it looks like, so a
+    // message of two words is one operand. Every other option is unknown
+    // here: `plan-action` has no other, and a path that looks like one goes
+    // after `--`.
+    let mut message = None;
+    let mut operands: Vec<&OsStr> = Vec::new();
+    let mut index = 0;
+    let mut after_double_dash = false;
+    while index < rest.len() {
+        let word = rest[index].as_os_str();
+        if after_double_dash {
+            operands.push(word);
+        } else if word == "--" {
+            after_double_dash = true;
+        } else if (word == "-m" || word == "--message") && (verb == "commit" || verb == "create-tag") {
+            if message.is_some() {
+                return Err(Usage(format!("plan-action {verb} takes one -m. {PLAN_USAGE}")));
+            }
+            index += 1;
+            message = Some(rest.get(index).ok_or_else(|| Usage("-m needs a message".into()))?.as_os_str());
+        } else if word.to_str().is_some_and(|word| word.starts_with('-')) {
+            let except = if verb == "commit" || verb == "create-tag" { " except -m <message>" } else { "" };
+            return Err(Usage(format!("plan-action {verb} takes no option{except}; write -- before paths. {PLAN_USAGE}")));
+        } else {
+            operands.push(word);
+        }
+        index += 1;
     }
     let names = || operands.iter().map(|word| text(word, PLAN_USAGE)).collect::<Result<Vec<String>, Usage>>();
     match verb {
@@ -729,13 +825,24 @@ fn plan_action(words: &[OsString]) -> Result<PlanAction, Usage> {
             // `-m <message>` and nothing else, as `commit` takes it. The
             // message is required: another process executes the plan, so
             // there is no draft to fall back on at plan time.
-            match (options.as_slice(), operands.as_slice()) {
-                ([flag], [message]) if matches!(flag.to_str(), Some("-m" | "--message")) => {
-                    Ok(PlanAction::Commit { text: text(message, PLAN_USAGE)? })
-                }
-                _ => Err(Usage(format!("plan-action commit needs -m <message>. {PLAN_USAGE}"))),
+            match (message, operands.as_slice()) {
+                (Some(message), []) => Ok(PlanAction::Commit { text: text(message, PLAN_USAGE)? }),
+                _ => Err(Usage(format!("plan-action commit -m <message>, and nothing else. {PLAN_USAGE}"))),
             }
         }
+        "create-tag" => {
+            // `create-tag <name>` or `create-tag -m <message> <name>`, as
+            // `tag` takes them; the plan makes the tag at HEAD.
+            match (message, operands.as_slice()) {
+                (None, [name]) => Ok(PlanAction::CreateTag { name: text(name, PLAN_USAGE)?, message: None }),
+                (Some(message), [name]) => Ok(PlanAction::CreateTag { name: text(name, PLAN_USAGE)?, message: Some(text(message, PLAN_USAGE)?) }),
+                _ => Err(Usage(format!("plan-action create-tag <name> | plan-action create-tag -m <message> <name>. {PLAN_USAGE}"))),
+            }
+        }
+        "delete-tag" => match names()?.as_slice() {
+            [name] => Ok(PlanAction::DeleteTag { name: name.clone() }),
+            _ => Err(Usage(format!("plan-action delete-tag <name>. {PLAN_USAGE}"))),
+        },
         "merge" | "rebase" | "checkout" => Err(Usage(format!(
             "plan-action {verb} is not in this build; it arrives with the history-move half. {PLAN_USAGE}"
         ))),
@@ -893,6 +1000,20 @@ mod tests {
         assert!(parse(&["control", "plan-action", "stage"]).is_err(), "stage needs a path");
         assert!(parse(&["control", "plan-action", "create-branch"]).is_err(), "create-branch needs a name");
         assert!(parse(&["control", "plan-action", "create-branch", "a", "b"]).is_err(), "one name only");
+        // A message of several words is one operand: `-m` takes the next word
+        // whole, whatever it looks like.
+        assert_eq!(parse(&["control", "plan-action", "commit", "-m", "ship it now"]).unwrap().command, Command::Control {
+            verb: ControlVerb::PlanAction { action: PlanAction::Commit { text: "ship it now".into() } },
+        });
+        assert_eq!(parse(&["control", "plan-action", "create-tag", "-m", "a release", "v2"]).unwrap().command, Command::Control {
+            verb: ControlVerb::PlanAction { action: PlanAction::CreateTag { name: "v2".into(), message: Some("a release".into()) } },
+        });
+        assert_eq!(parse(&["control", "plan-action", "create-tag", "v1"]).unwrap().command, Command::Control {
+            verb: ControlVerb::PlanAction { action: PlanAction::CreateTag { name: "v1".into(), message: None } },
+        });
+        assert_eq!(parse(&["control", "plan-action", "delete-tag", "v1"]).unwrap().command, Command::Control {
+            verb: ControlVerb::PlanAction { action: PlanAction::DeleteTag { name: "v1".into() } },
+        });
         assert!(parse(&["control", "plan-action", "commit"]).is_err(), "commit needs -m: another process executes the plan");
         assert!(parse(&["control", "plan-action", "commit", "-m"]).is_err(), "-m needs a message");
         assert!(parse(&["control", "plan-action", "commit", "-m", "a", "-m", "b"]).is_err(), "one message");

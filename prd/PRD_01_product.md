@@ -81,6 +81,7 @@ Matching a reference never means copying it. The table of design decisions below
 | `stage` / `unstage` | `stage [-C <path>] [--] <path>...` | SrcMgr names; paths are literal, never patterns |
 | `commit` | `commit [-C <path>] [-m <message> \| --amend]` | Without `-m` the saved draft is used, as before |
 | `branch` | `branch [-C <path>] [--list] \| [-m \[<old>\] <new>]` | List and rename; `create`/`switch` keep their SrcMgr names because `git switch` is its own verb |
+| `tag` | `tag [-C <path>] [--list] \| <name> [<commit>] \| -a <name> -m <message> [<commit>] \| -d <name>` | Local tags only. `-m` alone makes an annotated tag, as in Git; an annotated tag needs a committer identity. `-a` without `-m` would open an editor and is a usage error here. `tag -d` with no name deletes nothing in Git and exits 0; here it is a usage error, because it is a mistake and not a no-op |
 | `clone` | `clone [--branch <b>] [--depth <n>] <url> <dir>` | Unchanged; already the Git spelling |
 | `fetch` / `pull` / `push` | `fetch [-C <path>] <remote>` · `pull [-C <path>]` · `push [-C <path>] <remote>` | `pull` stays fast-forward only |
 | `remote` | `remote [-C <path>] list \| tracking [--json] \| add/set-url/rename/remove ... [--yes]` | `tracking` is a SrcMgr verb |

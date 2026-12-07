@@ -128,7 +128,7 @@ fn pathspec_command(verb: &str, paths: &[OsString]) -> Vec<OsString> {
     arguments
 }
 
-fn run_mutation(
+pub(crate) fn run_mutation(
     installation: &GitInstallation,
     identity: &RepositoryIdentity,
     arguments: &[OsString],

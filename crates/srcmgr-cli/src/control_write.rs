@@ -56,40 +56,57 @@ pub(super) fn plan_action(options: &Options, action: PlanAction) -> Result<JsonV
     // planned, exactly as before the window would draw a review.
     let session = open_trusted(options, &worktree)?;
     refuse_unfinished_operation(&session, "planning a write")?;
-    let mut message = None;
-    let action = checked_action(options, &worktree, &session, action, &mut message)?;
+    let checked = checked_action(options, &worktree, &session, action)?;
     let binding = plan::Binding {
         worktree: srcmgr_domain::NativePath::new(worktree.as_os_str().to_owned()).display_label(),
         fingerprint: trust_fingerprint(&worktree)?,
         state: hex(&crate::confirmation::state(&session, false)?),
         instance: instance(options)?,
-        // A commit is bound to its message by digest; the message itself is
-        // the draft, and the execution compares the two.
-        subject: message.as_deref().map_or_else(String::new, |text| hex(&Sha256::digest(text.as_bytes()))),
+        subject: checked.subject,
     };
-    let record = Plan { id: crate::confirmation::ticket()?, created: plan::now(), binding, action };
+    let record = Plan { id: crate::confirmation::ticket()?, created: plan::now(), binding, action: checked.action };
     let mut store = open_profile_store(options)?;
     store.put_plan(&record.id, &plan::encode(&record)).map_err(|error| error.to_string())?;
-    // The message is the repository's draft, as it is for the window: PRD 13
-    // requires the exact submitted text to be durable before Git is launched,
-    // and a refused commit keeps it.
-    if let Some(message) = message {
+    // A commit's message is the repository's draft, as it is for the window:
+    // PRD 13 requires the exact submitted text to be durable before Git is
+    // launched, and a refused commit keeps it.
+    if let Some(message) = checked.draft {
         store.put_draft(crate::BACKEND_GIT, &repository_key(&worktree)?, &message).map_err(|error| error.to_string())?;
+    }
+    if let Some(message) = checked.tag_message {
+        store.put_draft(TAG_DRAFTS, &tag_draft_key(&record.id), &message).map_err(|error| error.to_string())?;
     }
     Ok(envelope(record.fields()))
 }
 
-/// The plan names paths the status knows and a branch name Git would accept,
-/// as the window's own jobs require, and a commit only an index that could be
-/// committed. Nothing is written to the repository here: these are the reads
-/// the window does before it enables the button.
+/// What planning an action found: the action as it will be recorded, the
+/// digest the plan is bound to beyond the repository state, and the message
+/// that must become the draft.
+struct Checked {
+    action: Action,
+    /// A digest of what the plan acts on that the repository state hash does
+    /// not cover: a commit's or an annotated tag's message, or the object a
+    /// tag to be deleted points at. Empty when there is nothing of the kind.
+    subject: String,
+    /// The text to store as the repository's draft. A commit only.
+    draft: Option<String>,
+    /// The message of an annotated tag, kept under the tag draft namespace
+    /// until the plan is executed. It has no other durable home.
+    tag_message: Option<String>,
+}
+
+/// The plan names paths the status knows, a branch or tag name Git would
+/// accept, a tag that does or does not exist as the verb needs, and a commit
+/// only an index that could be committed. Nothing is written to the
+/// repository here: these are the reads the window does before it enables
+/// the button.
 fn checked_action(
     options: &Options,
     worktree: &std::path::Path,
     session: &Session,
     action: PlanAction,
-    message: &mut Option<String>,
-) -> Result<Action, String> {
+) -> Result<Checked, String> {
+    let plain = |action: Action| Ok(Checked { action, subject: String::new(), draft: None, tag_message: None });
     let paths_of = |paths: &[String], verb: &str| -> Result<Vec<String>, String> {
         let status = srcmgr_git::read_status(&session.installation, &session.identity, Generation(1))
             .map_err(|error| error.to_string())?;
@@ -99,16 +116,25 @@ fn checked_action(
                 .ok_or_else(|| format!("not a changed path: {path}"))
         }).collect::<Result<Vec<_>, _>>().map_err(|error| format!("{verb}: {error}"))
     };
+    let tag_reference = |name: &str| -> Result<String, String> {
+        if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
+            return Err(format!("'{name}' is not a tag name"));
+        }
+        let reference = format!("refs/tags/{name}");
+        srcmgr_git::run_raw(&session.installation, &session.identity, &["check-ref-format", &reference])
+            .map_err(|_| format!("'{name}' is not a tag name Git accepts"))?;
+        Ok(reference)
+    };
     match action {
-        PlanAction::Stage { paths } => Ok(Action::Stage { paths: paths_of(&paths, "stage")? }),
-        PlanAction::Unstage { paths } => Ok(Action::Unstage { paths: paths_of(&paths, "unstage")? }),
+        PlanAction::Stage { paths } => plain(Action::Stage { paths: paths_of(&paths, "stage")? }),
+        PlanAction::Unstage { paths } => plain(Action::Unstage { paths: paths_of(&paths, "unstage")? }),
         PlanAction::CreateBranch { name } => {
             checked_branch_name(session, &name)?;
-            Ok(Action::CreateBranch { name })
+            plain(Action::CreateBranch { name })
         }
         PlanAction::SwitchBranch { name } => {
             checked_branch_name(session, &name)?;
-            Ok(Action::SwitchBranch { name })
+            plain(Action::SwitchBranch { name })
         }
         PlanAction::Commit { text } => {
             if text.trim().is_empty() {
@@ -125,8 +151,46 @@ fn checked_action(
             if let Some(reason) = &review.blocked {
                 return Err(reason.clone());
             }
-            *message = Some(text);
-            Ok(Action::Commit { files: review.files.iter().map(|file| file.path.display_label()).collect() })
+            Ok(Checked {
+                action: Action::Commit { files: review.files.iter().map(|file| file.path.display_label()).collect() },
+                subject: hex(&Sha256::digest(text.as_bytes())),
+                draft: Some(text),
+                tag_message: None,
+            })
+        }
+        PlanAction::CreateTag { name, message } => {
+            // Everything `create_tag` would refuse, asked now and read-only:
+            // the name, an existing tag of it, and the identity an annotated
+            // tag needs.
+            let reference = tag_reference(&name)?;
+            if srcmgr_git::reference_target(&session.installation, &session.identity, &reference).is_ok() {
+                return Err(format!("a tag named {name} already exists"));
+            }
+            match message {
+                None => plain(Action::CreateTag { name, annotated: false }),
+                Some(message) => {
+                    if message.trim().is_empty() {
+                        return Err("the tag message is empty".to_owned());
+                    }
+                    let identity = srcmgr_git::IdentityConfig::read(&session.installation, &session.identity).map_err(|error| error.to_string())?;
+                    if identity.committer.is_none() {
+                        return Err("an annotated tag needs a committer identity; set user.name and user.email".to_owned());
+                    }
+                    Ok(Checked {
+                        action: Action::CreateTag { name, annotated: true },
+                        subject: hex(&Sha256::digest(message.as_bytes())),
+                        draft: None,
+                        tag_message: Some(message),
+                    })                }
+            }
+        }
+        PlanAction::DeleteTag { name } => {
+            let reference = tag_reference(&name)?;
+            // The object the name points at now is what the plan is bound
+            // to: a tag moved under the plan is a different deletion.
+            let target = srcmgr_git::reference_target(&session.installation, &session.identity, &reference)
+                .map_err(|_| format!("no local tag named {name}"))?;
+            Ok(Checked { action: Action::DeleteTag { name }, subject: target, draft: None, tag_message: None })
         }
     }
 }
@@ -151,8 +215,10 @@ pub(super) fn execute_plan(options: &Options, id: &OsString, confirm_destructive
     };
     let record = plan::decode(&id, &body).ok_or_else(|| format!("plan {id} is malformed; make a new plan"))?;
     if !record.is_live(plan::now()) {
-        // An expired plan is spent too: it is removed, and the record says why.
+        // An expired plan is spent too: it is removed, and the record says
+        // why. Whatever it kept beside the plan goes with it.
         store.consume_plan_as_job(&id, &job_body(record.created, &record.action.label(), EXPIRED, "expired before execution")).map_err(|error| error.to_string())?;
+        let _ = store.delete_draft(TAG_DRAFTS, &tag_draft_key(&id));
         return Err(format!("plan {id} expired; make a new plan"));
     }
     if record.binding.instance != instance(options)? {
@@ -197,6 +263,7 @@ pub(super) fn execute_plan(options: &Options, id: &OsString, confirm_destructive
 
     let outcome = match &record.action {
         Action::Commit { .. } => commit(options, &worktree, &session, &record),
+        Action::CreateTag { .. } | Action::DeleteTag { .. } => tag(options, &session, &record),
         _ => observe(&session, &record),
     };
     let mut store = open_profile_store(options)?;
@@ -387,8 +454,85 @@ fn apply(session: &Session, action: &Action) -> Result<String, String> {
         }
         // A commit is journalled and read back by `commit`, never by the
         // state hash: its outcome has a type of its own in the Git layer.
-        Action::Commit { .. } => Err("a commit plan is executed by `commit`".to_owned()),
+        // A tag is read back by `tag`: the state hash does not cover tags.
+        Action::Commit { .. } | Action::CreateTag { .. } | Action::DeleteTag { .. } => {
+            Err("this plan is executed by its own function".to_owned())
+        }
     }
+}
+
+/// A tag through a plan. The repository state hash does not cover tags, so
+/// the plan is bound to what it acts on: the object a deleted tag pointed at,
+/// or the message an annotated one carries. The Git layer reads the result
+/// back; this reads the binding first. The plan is already spent when this
+/// runs, so the draft it kept goes whichever way the tag goes.
+fn tag(options: &Options, session: &Session, record: &Plan) -> Outcome {
+    let outcome = tag_bound(options, session, record);
+    let _ = open_profile_store(options).and_then(|mut store| store.delete_draft(TAG_DRAFTS, &tag_draft_key(&record.id)).map_err(|error| error.to_string()));
+    outcome
+}
+
+fn tag_bound(options: &Options, session: &Session, record: &Plan) -> Outcome {
+    let git = &session.installation;
+    let repo = &session.identity;
+    let refused = |text: String| Outcome { state: REFUSED, text };
+    match &record.action {
+        Action::CreateTag { name, annotated } => {
+            let message = if *annotated {
+                // The message is kept as a draft under the tag namespace: a
+                // plan record holds no text, and the digest binds the two.
+                let found = open_profile_store(options)
+                    .and_then(|store| store.get_draft(TAG_DRAFTS, &tag_draft_key(&record.id)).map_err(|error| error.to_string()));
+                match found {
+                    Ok(Some(message)) if hex(&Sha256::digest(message.as_bytes())) == record.binding.subject => message,
+                    Ok(Some(_)) => return refused("the tag message changed since the plan was made; make a new plan".to_owned()),
+                    Ok(None) => return refused("the tag message is no longer available; make a new plan".to_owned()),
+                    Err(error) => return Outcome { state: UNKNOWN, text: format!("{error}; nothing was written") },
+                }
+            } else {
+                String::new()
+            };
+            let result = if *annotated {
+                srcmgr_git::create_tag(git, repo, name, Some(&message), None)
+            } else {
+                srcmgr_git::create_tag(git, repo, name, None, None)
+            };
+            match result {
+                Ok(report) => Outcome {
+                    state: OBSERVED,
+                    text: format!("tag {name} at {}{}", crate::short(&report.target), if report.annotated { " (annotated)" } else { "" }),
+                },
+                Err(error) => refused(error.to_string()),
+            }
+        }
+        Action::DeleteTag { name } => {
+            let reference = format!("refs/tags/{name}");
+            match srcmgr_git::reference_target(git, repo, &reference) {
+                Ok(target) if target != record.binding.subject => {
+                    return refused(format!("tag {name} moved since the plan was made; make a new plan"));
+                }
+                Ok(_) => {}
+                Err(_) => return refused(format!("no local tag named {name}; nothing was deleted")),
+            }
+            match srcmgr_git::delete_tag(git, repo, name) {
+                Ok(deletion) => Outcome {
+                    state: OBSERVED,
+                    text: format!("deleted tag {name} (was {}{})", crate::short(&deletion.target), if deletion.annotated { ", annotated" } else { "" }),
+                },
+                Err(error) => refused(error.to_string()),
+            }
+        }
+        _ => Outcome { state: UNKNOWN, text: "not a tag plan; nothing was written".to_owned() },
+    }
+}
+
+/// The drafts-table namespace an annotated tag's message is kept under until
+/// its plan is executed. Separate from the commit draft, which the window and
+/// `commit` read for the same repository.
+const TAG_DRAFTS: &str = "git-tag";
+
+fn tag_draft_key(plan: &str) -> String {
+    format!("plan-{plan}")
 }
 
 /// `GitError`'s own message: a category and, for an exit, Git's first error

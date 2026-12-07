@@ -34,7 +34,7 @@ mod confirmation;
 mod entry;
 mod tools;
 
-use args::{BranchAction, Command, ConfigAction, DraftAction, HunkAction, Porcelain, RemoteAction, RemoteChange, TrustAction, Usage};
+use args::{BranchAction, Command, ConfigAction, DraftAction, HunkAction, Porcelain, RemoteAction, RemoteChange, TagAction, TrustAction, Usage};
 
 const SCHEMA: &str = "minicon-srcmgr.status/1";
 const TRUST_FILE: &str = "trust.v1";
@@ -99,6 +99,7 @@ fn run(arguments: Vec<OsString>) -> Result<(), Refusal> {
         Command::Gui { control } => gui(&options, control)?,
         Command::Diff { staged, path } => diff_command(&options, &path, staged)?,
         Command::Branch { action } => branch_command(&options, action)?,
+        Command::Tag { action } => tag_command(&options, action)?,
         Command::Remote { action } => remote_command(&options, action)?,
         Command::Fetch { remote, json } => fetch_command(&options, &remote, json)?,
         Command::Clone { url, directory, branch, depth } => clone_command(&options, &url, directory, branch, depth)?,
@@ -136,6 +137,35 @@ fn gui(options: &Options, control: bool) -> Result<(), String> {
 }
 
 /// `branch [--list] | -m [<old>] <new> | create <name> | switch <name>`.
+/// `tag [--list] | tag <name> [<commit>] | tag -a <name> -m <message> [<commit>] | tag -d <name>`.
+/// The list is one name per line, as `git tag` prints it; a create or delete
+/// reports the object the name pointed at, read back from Git.
+fn tag_command(options: &Options, action: TagAction) -> Result<(), String> {
+    let worktree = worktree_argument(options)?;
+    let session = open_trusted(options, &worktree)?;
+    let (git, repo) = (&session.installation, &session.identity);
+    match action {
+        TagAction::List => {
+            for tag in srcmgr_git::list_tags(git, repo).map_err(|error| error.to_string())? {
+                println!("{}", tag.name);
+            }
+        }
+        TagAction::Create { name, target } => {
+            let report = srcmgr_git::create_tag(git, repo, &name, None, target.as_deref()).map_err(|error| error.to_string())?;
+            println!("tagged {} at {}{}", name, short(&report.target), if report.annotated { " (annotated)" } else { "" });
+        }
+        TagAction::Annotate { name, message, target } => {
+            let report = srcmgr_git::create_tag(git, repo, &name, Some(&message), target.as_deref()).map_err(|error| error.to_string())?;
+            println!("tagged {} at {} (annotated)", name, short(&report.target));
+        }
+        TagAction::Delete(name) => {
+            let deletion = srcmgr_git::delete_tag(git, repo, &name).map_err(|error| error.to_string())?;
+            println!("deleted tag '{}' (was {})", name, short(&deletion.target));
+        }
+    }
+    Ok(())
+}
+
 fn branch_command(options: &Options, action: BranchAction) -> Result<(), String> {
     let worktree = worktree_argument(options)?;
     let session = open_trusted(options, &worktree)?;

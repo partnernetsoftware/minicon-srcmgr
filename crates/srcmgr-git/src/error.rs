@@ -89,6 +89,16 @@ pub enum GitError {
     StaleSelection,
     UnsupportedStashStorage,
     StashPublicationIncomplete,
+    /// The tag name is not a valid ref under Git's rules.
+    InvalidTagName,
+    /// A local tag of that name already exists.
+    TagExists,
+    /// No local tag of that name exists; one only on a remote is not deleted.
+    TagNotFound,
+    /// An annotated tag needs a committer identity and none is configured.
+    TagIdentity,
+    /// The deletion reported success but the ref is still there.
+    TagStillPresent,
 }
 
 impl fmt::Display for GitError {
@@ -134,6 +144,11 @@ impl fmt::Display for GitError {
                 write!(formatter, "Git status output record {record} did not match the expected format")
             }
             Self::InvalidName => formatter.write_str("the branch name is not valid"),
+            Self::InvalidTagName => formatter.write_str("the tag name is not valid"),
+            Self::TagExists => formatter.write_str("a tag with that name already exists"),
+            Self::TagNotFound => formatter.write_str("no local tag with that name"),
+            Self::TagIdentity => formatter.write_str("an annotated tag needs a committer identity; set user.name and user.email"),
+            Self::TagStillPresent => formatter.write_str("the tag is still present after its deletion was reported; inspect refs/tags"),
             Self::InitializationTarget(reason) => formatter.write_str(reason),
             Self::InvalidIdentity => formatter.write_str("name and email must be nonempty, at most 1024 UTF-8 bytes, with no controls, angle brackets or surrounding whitespace; email cannot contain whitespace"),
             Self::IdentityConfigChanged => formatter.write_str("repository config changed, is not a plain bounded file, or no longer matches this identity preview; reload and review again"),

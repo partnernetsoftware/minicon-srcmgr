@@ -1,9 +1,11 @@
 # 0.2.3 the control surface
 
 Status: `[-]` in progress. The observe verbs and the plan → execute → wait
-chain for `stage`, `unstage`, `create-branch`, `switch-branch` and `commit`
-are built and verified. Not started: the destructive class with a real
-destructive verb, and `cancel-job`. The workspace version is **0.2.2**.
+chain for `stage`, `unstage`, `create-branch`, `switch-branch`, `commit`,
+`create-tag` and `delete-tag` are built and verified, and the destructive
+class is proven on a real destructive verb. Not started: `cancel-job`, and
+`merge`, `rebase`, `checkout`, cherry-pick, revert, reset and amend through a
+plan, each of which waits for its verb. The workspace version is **0.2.2**.
 
 ## Why this version exists
 
@@ -124,7 +126,7 @@ take keys.
 | K1 · observe | Each read verb emits one document with the schema string and the pinned field set | `[v]` `crates/srcmgr-cli/tests/control.rs` pins the field set of `version`, `capabilities`, `list-repositories` and `repo-snapshot`, shows an unfinished merge with its unmerged path, and proves with a marker-writing Git that `repo-snapshot` refuses an untrusted repository before Git runs |
 | K2 · plan | A plan lists exactly the effects its apply performs; nothing is written at plan time | `[v]` `crates/srcmgr-cli/tests/control.rs`: the plan document's field set is pinned (`schema, id, verb, worktree, trust_fingerprint, generation, effects, risk, created, expires`); HEAD, index and working file are byte-identical after `plan-action`; two plans for one request get different ids; a path the status does not know and a name Git refuses are refused at plan time |
 | K3 · execute | Stale, replayed and foreign-instance plans are refused without a write; a job records the observed outcome | `[v]` the same file, for `stage`, `create-branch`, `switch-branch` and `commit`: `execute-plan` ends `observed` with the file staged, asserted with `git diff --cached`; a branch plan's outcome names the object id `git rev-parse` reports; a commit plan is journalled before Git runs, names the new commit, clears the draft and leaves no intent; a replayed id exits 1 and writes nothing; a plan made before a repository change is refused as stale, twice, and is not consumed; a commit whose draft was edited is launched, spent and `refused` with the draft kept; a plan under another profile is refused and intact under its own; revoked trust refuses before the plan is read; `wait-job` and `jobs` return the recorded state. `unknown` is reasoned, not exercised |
-| K4 · destructive | A destructive plan needs the setting and the flag; default refuses | `[-]` The gate is built and its refusals are pinned: `--confirm-destructive` on an ordinary plan is refused with the plan left intact; `control.destructive` is `unset` by default; `config set` accepts only `refuse` or `allow` and a misspelt value writes nothing. Not proven: a destructive plan needing both, because this build has no destructive verb. It is proven when the history moves of [0.2.4](plan-0.2.4.md) bring one |
+| K4 · destructive | A destructive plan needs the setting and the flag; default refuses | `[v]` `crates/srcmgr-cli/tests/control.rs`: `plan-action delete-tag` is planned with `risk: destructive`; `--confirm-destructive` alone is refused while `control.destructive` is unset and the tag stays; with the setting and without the flag it is refused again and the tag stays; with both the plan launches and the tag is gone as `git tag -l` reports. The refusals do not spend the plan, so the same id runs once allowed. `--confirm-destructive` on an ordinary plan is refused with the plan left intact; `config set` accepts only `refuse` or `allow` |
 | K5 · gate | No `control` verb reaches repository Git on an untrusted repository | `[v]` Every `control` verb that touches a repository (`repo-snapshot`, `plan-action`, `execute-plan`) passes `open_trusted`; the marker-writing Git never runs for an untrusted repository in any of them |
 
 ## Selected verification and stopping

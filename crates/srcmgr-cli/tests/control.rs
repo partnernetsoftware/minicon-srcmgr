@@ -573,6 +573,100 @@ fn a_commit_plan_is_stale_when_the_index_changed() {
 }
 
 #[test]
+fn a_destructive_plan_needs_the_setting_and_the_flag_and_neither_alone() {
+    let planned = trusted("destructive-tag");
+    let repo = &planned.repo;
+    assert!(git(repo, &["tag", "v1"]).status.success());
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "delete-tag", "v1"]));
+    // The plan itself names its class.
+    let plan_again = planned.at(&["control", "plan-action", "delete-tag", "v1"]);
+    let text = String::from_utf8_lossy(&plan_again.stdout);
+    assert!(value_of(&text, "risk") == Some("destructive"), "{text}");
+    assert!(text.contains(r#""kind": "delete-tag""#), "{text}");
+
+    // Default: the setting is unset. The flag alone does not open the gate,
+    // and the plan is not consumed by the refusal.
+    let refused = planned.at(&["control", "execute-plan", "--confirm-destructive", &id]);
+    assert_eq!(refused.status.code(), Some(1), "{}", String::from_utf8_lossy(&refused.stdout));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("control.destructive is not 'allow'"), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!(git(repo, &["tag", "-l"]).stdout.starts_with(b"v1"), "the tag is still there");
+
+    // With the setting but without the flag: still refused, still not spent.
+    assert!(product(&planned.profile, &["config", "set", "control.destructive", "allow"]).status.success());
+    let refused = planned.at(&["control", "execute-plan", &id]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("pass --confirm-destructive"), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!(git(repo, &["tag", "-l"]).stdout.starts_with(b"v1"), "the tag is still there");
+
+    // Both: the plan launches, and the deletion is read back.
+    let output = planned.at(&["control", "execute-plan", "--confirm-destructive", &id]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("observed"), "{text}");
+    assert!(text.contains("deleted tag v1"), "{text}");
+    assert!(git(repo, &["tag", "-l"]).stdout.is_empty(), "the tag is gone, as Git reports it");
+}
+
+#[test]
+fn a_tag_plan_creates_lightweight_and_annotated_tags_at_head() {
+    // The repository's own identity, written before trust is granted: a
+    // config change afterwards moves the fingerprint and the gate refuses.
+    let scratch = Scratch::new("tag-plan");
+    let repo = scratch.repository();
+    assert!(git(&repo, &["config", "user.name", "Fixture"]).status.success());
+    assert!(git(&repo, &["config", "user.email", "fixture@example.invalid"]).status.success());
+    let profile = scratch.0.join("profile");
+    assert!(product(&profile, &["-C", repo.to_str().expect("utf-8"), "trust", "grant"]).status.success());
+    let planned = Planned { scratch, repo, profile };
+    let repo = &planned.repo;
+    let head = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "create-tag", "v1"]));
+    let output = planned.at(&["control", "execute-plan", &id]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("observed"), "{text}");
+    assert!(text.contains(&format!("tag v1 at {}", &head[..12])), "{text}");
+    assert!(String::from_utf8_lossy(&git(repo, &["for-each-ref", "--format=%(objecttype)", "refs/tags/v1"]).stdout).trim() == "commit");
+
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "create-tag", "-m", "a release", "v2"]));
+    let output = planned.at(&["control", "execute-plan", &id]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("observed"), "{text}");
+    assert!(text.contains("(annotated)"), "{text}");
+    assert!(String::from_utf8_lossy(&git(repo, &["for-each-ref", "--format=%(objecttype)", "refs/tags/v2"]).stdout).trim() == "tag");
+    assert!(String::from_utf8_lossy(&git(repo, &["tag", "-n1", "-l", "v2"]).stdout).contains("a release"), "the message is in the tag");
+
+    // A duplicate is refused at plan time.
+    let duplicate = planned.at(&["control", "plan-action", "create-tag", "v1"]);
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already exists"));
+    // A missing tag cannot be planned for deletion.
+    let missing = planned.at(&["control", "plan-action", "delete-tag", "nope"]);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no local tag"));
+}
+
+#[test]
+fn a_tag_plan_is_stale_when_the_tag_moved_under_it() {
+    let planned = trusted("tag-moved");
+    let repo = &planned.repo;
+    assert!(git(repo, &["tag", "v1"]).status.success());
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "delete-tag", "v1"]));
+    // The tag is deleted and recreated at another object behind the plan.
+    // HEAD, the entries and the index do not move, so the repository state
+    // hash still matches: only the tag's own binding can catch this. The
+    // object is a blob, which a tag may point at.
+    let blob = String::from_utf8_lossy(&git(repo, &["hash-object", "-w", "a.txt"]).stdout).trim().to_owned();
+    assert!(git(repo, &["tag", "-d", "v1"]).status.success());
+    assert!(git(repo, &["tag", "v1", &blob]).status.success());
+    assert!(product(&planned.profile, &["config", "set", "control.destructive", "allow"]).status.success());
+    let output = planned.at(&["control", "execute-plan", "--confirm-destructive", &id]);
+    assert!(output.status.success(), "launched and spent; the refusal is the job's state: {}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("refused"), "{text}");
+    assert!(text.contains("moved since the plan"), "{text}");
+    assert_eq!(String::from_utf8_lossy(&git(repo, &["rev-parse", "v1"]).stdout).trim(), blob, "the recreated tag is untouched");
+}
+
+#[test]
 fn confirm_destructive_is_refused_unless_the_profile_allows_it() {
     let planned = trusted("destructive");
     let id = planned.plan_id(&planned.at(&["control", "plan-action", "stage", "--", "a.txt"]));
