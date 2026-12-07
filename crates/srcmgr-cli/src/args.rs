@@ -111,6 +111,9 @@ pub enum PlanAction {
     Unstage { paths: Vec<String> },
     CreateBranch { name: String },
     SwitchBranch { name: String },
+    /// Commit the index with `text`. A plan is executed by another process,
+    /// so the message is given here and never read from a draft.
+    Commit { text: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -620,7 +623,7 @@ const REPLACED_HISTORY: &str = "'history' was removed; use 'log'. Example: minic
 const REPLACED_SETTING: &str = "'setting' was removed; use 'config'. Example: minicon-srcmgr config get history.limit";
 const REPLACED_IGNORE: &str = "'ignore' was removed; use 'check-ignore'. Example: minicon-srcmgr check-ignore -C <path> -- <path>";
 const CONTROL_USAGE: &str = "control version | capabilities | list-repositories | repo-snapshot | jobs | ui-snapshot | plan-action <verb> [--] <args> | execute-plan <id> [--confirm-destructive] | wait-job <id> [--timeout <s>] | cancel-job";
-const PLAN_USAGE: &str = "plan-action stage|unstage [--] <path>... | plan-action create-branch|switch-branch <name>";
+const PLAN_USAGE: &str = "plan-action stage|unstage [--] <path>... | plan-action create-branch|switch-branch <name> | plan-action commit -m <message>";
 const EXECUTE_USAGE: &str = "execute-plan <id> [--confirm-destructive]";
 const WAIT_USAGE: &str = "wait-job <id> [--timeout <seconds>]";
 
@@ -688,16 +691,17 @@ fn control(words: &[OsString]) -> Result<ControlVerb, Usage> {
 
 /// `plan-action <verb> [--] <args...>`. Paths are taken after `--` or, without
 /// it, as every word that is not an option, as `stage` and `unstage` take them.
+/// The only option any verb accepts is `commit`'s `-m`.
 fn plan_action(words: &[OsString]) -> Result<PlanAction, Usage> {
     let Some((verb, rest)) = words.split_first() else {
         return Err(Usage(PLAN_USAGE.into()));
     };
+    let verb = verb.to_str().ok_or_else(|| Usage(PLAN_USAGE.to_owned()))?;
     let (options, operands) = split(rest);
-    if !options.is_empty() {
-        return Err(Usage(format!("plan-action takes no option of its own; write -- before paths. {PLAN_USAGE}")));
+    if !options.is_empty() && verb != "commit" {
+        return Err(Usage(format!("plan-action {verb} takes no option; write -- before paths. {PLAN_USAGE}")));
     }
     let names = || operands.iter().map(|word| text(word, PLAN_USAGE)).collect::<Result<Vec<String>, Usage>>();
-    let verb = verb.to_str().ok_or_else(|| Usage(PLAN_USAGE.to_owned()))?;
     match verb {
         "stage" => {
             let paths = names()?;
@@ -721,6 +725,17 @@ fn plan_action(words: &[OsString]) -> Result<PlanAction, Usage> {
             [name] => Ok(PlanAction::SwitchBranch { name: name.clone() }),
             _ => Err(Usage(PLAN_USAGE.into())),
         },
+        "commit" => {
+            // `-m <message>` and nothing else, as `commit` takes it. The
+            // message is required: another process executes the plan, so
+            // there is no draft to fall back on at plan time.
+            match (options.as_slice(), operands.as_slice()) {
+                ([flag], [message]) if matches!(flag.to_str(), Some("-m" | "--message")) => {
+                    Ok(PlanAction::Commit { text: text(message, PLAN_USAGE)? })
+                }
+                _ => Err(Usage(format!("plan-action commit needs -m <message>. {PLAN_USAGE}"))),
+            }
+        }
         "merge" | "rebase" | "checkout" => Err(Usage(format!(
             "plan-action {verb} is not in this build; it arrives with the history-move half. {PLAN_USAGE}"
         ))),
@@ -869,12 +884,18 @@ mod tests {
         assert_eq!(parse(&["control", "plan-action", "switch-branch", "main"]).unwrap().command, Command::Control {
             verb: ControlVerb::PlanAction { action: PlanAction::SwitchBranch { name: "main".into() } },
         });
+        assert_eq!(parse(&["control", "plan-action", "commit", "-m", "ship it"]).unwrap().command, Command::Control {
+            verb: ControlVerb::PlanAction { action: PlanAction::Commit { text: "ship it".into() } },
+        });
         // No raw Git argument list: an option is refused, not passed through,
         // and a path that looks like one needs `--`.
         assert!(parse(&["control", "plan-action", "stage", "-m"]).is_err(), "an option is not a path");
         assert!(parse(&["control", "plan-action", "stage"]).is_err(), "stage needs a path");
         assert!(parse(&["control", "plan-action", "create-branch"]).is_err(), "create-branch needs a name");
         assert!(parse(&["control", "plan-action", "create-branch", "a", "b"]).is_err(), "one name only");
+        assert!(parse(&["control", "plan-action", "commit"]).is_err(), "commit needs -m: another process executes the plan");
+        assert!(parse(&["control", "plan-action", "commit", "-m"]).is_err(), "-m needs a message");
+        assert!(parse(&["control", "plan-action", "commit", "-m", "a", "-m", "b"]).is_err(), "one message");
         // The Git-shaped spellings of the same writes are not accepted here:
         // `control` speaks the product's verbs, not Git's.
         assert!(parse(&["control", "plan-action", "switch", "-c", "x"]).is_err());

@@ -488,6 +488,91 @@ fn waitjob_names_a_job_it_does_not_know() {
 }
 
 #[test]
+fn a_commit_through_a_plan_is_journalled_observed_and_clears_the_draft() {
+    let planned = trusted("commit-plan");
+    let repo = &planned.repo;
+    assert!(git(repo, &["add", "a.txt"]).status.success(), "stage the change first");
+    let before = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "commit", "-m", "through a plan"]));
+    let plan_text = String::from_utf8_lossy(&planned.at(&["control", "wait-job", &id, "--timeout", "1"]).stdout).to_string();
+    assert!(!plan_text.contains("through a plan"), "no job exists before execution: {plan_text}");
+    // Plan time: HEAD is untouched, and the message is the draft.
+    assert_eq!(String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim(), before);
+    let draft = planned.at(&["draft", "show"]);
+    assert!(String::from_utf8_lossy(&draft.stdout).contains("through a plan"), "the exact message is durable before Git runs");
+
+    let output = planned.at(&["control", "execute-plan", &id]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("observed"), "{text}");
+    let after = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_ne!(after, before, "a commit was made");
+    assert!(text.contains(&after[..12]), "the outcome names the object id Git reports: {text}");
+    assert!(String::from_utf8_lossy(&git(repo, &["log", "-1", "--format=%s"]).stdout).trim() == "through a plan");
+    // The draft is cleared after an observed commit, and no intent is left.
+    assert!(!String::from_utf8_lossy(&planned.at(&["draft", "show"]).stdout).contains("through a plan"));
+    let snapshot = product(&planned.profile, &["-C", repo.to_str().expect("utf-8"), "control", "repo-snapshot"]);
+    assert!(value_of(&String::from_utf8_lossy(&snapshot.stdout), "pending_job") == Some("null"), "{}", String::from_utf8_lossy(&snapshot.stdout));
+}
+
+#[test]
+fn a_commit_plan_is_refused_when_nothing_could_be_committed() {
+    let planned = trusted("commit-refused");
+    let repo = &planned.repo;
+    // Nothing staged: the review is blocked, and no plan is made.
+    let output = planned.at(&["control", "plan-action", "commit", "-m", "nothing to commit"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Nothing is staged"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(git(repo, &["add", "a.txt"]).status.success());
+    // An empty message is refused before the review is read.
+    let output = planned.at(&["control", "plan-action", "commit", "-m", "   "]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("empty"), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn a_commit_plan_whose_message_changed_is_refused_and_the_draft_is_kept() {
+    let planned = trusted("commit-message-changed");
+    let repo = &planned.repo;
+    assert!(git(repo, &["add", "a.txt"]).status.success());
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "commit", "-m", "the planned message"]));
+    let before = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    // The draft is edited after the plan: the window lets the user keep
+    // typing, so this is a real sequence.
+    assert!(planned.at(&["draft", "save", "-m", "a different message"]).status.success());
+    let output = planned.at(&["control", "execute-plan", &id]);
+    // The plan itself launched and was spent, so the verb succeeds; that the
+    // commit was refused is the job's state, in the document. A non-zero
+    // exit is reserved for a plan that could not be launched at all.
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("refused"), "{text}");
+    assert!(text.contains("message changed since the plan"), "{text}");
+    assert_eq!(String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim(), before, "nothing was committed");
+    assert!(String::from_utf8_lossy(&planned.at(&["draft", "show"]).stdout).contains("a different message"), "the edited draft is kept");
+    // And the plan is spent: a refused launch is still a launch.
+    let replay = planned.at(&["control", "execute-plan", &id]);
+    assert_eq!(replay.status.code(), Some(1), "a plan is used once even when its job was refused");
+}
+
+#[test]
+fn a_commit_plan_is_stale_when_the_index_changed() {
+    let planned = trusted("commit-stale-index");
+    let repo = &planned.repo;
+    assert!(git(repo, &["add", "a.txt"]).status.success());
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "commit", "-m", "stale"]));
+    // Another path is staged behind the plan's back: the commit would now
+    // carry more than the plan named.
+    fs::write(repo.join("b.txt"), "later\n").expect("write");
+    assert!(git(repo, &["add", "b.txt"]).status.success());
+    let output = planned.at(&["control", "execute-plan", &id]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("stale"), "{stderr}");
+    assert!(String::from_utf8_lossy(&git(repo, &["log", "-1", "--format=%s"]).stdout).trim() == "initial", "nothing was committed");
+}
+
+#[test]
 fn confirm_destructive_is_refused_unless_the_profile_allows_it() {
     let planned = trusted("destructive");
     let id = planned.plan_id(&planned.at(&["control", "plan-action", "stage", "--", "a.txt"]));

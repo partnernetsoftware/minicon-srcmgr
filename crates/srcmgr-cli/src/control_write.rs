@@ -36,7 +36,7 @@ use srcmgr_git::GitError;
 use crate::args::PlanAction;
 use crate::control::envelope;
 use crate::plan::{self, Action, Plan, Risk};
-use crate::{Options, Session, open_profile_store, open_trusted, worktree_argument};
+use crate::{Options, Session, open_profile_store, open_trusted, repository_key, worktree_argument};
 
 /// The profile setting that lets a destructive plan run at all. Absent or
 /// anything but `allow` refuses; `allow` is a deliberate `config set`.
@@ -56,22 +56,40 @@ pub(super) fn plan_action(options: &Options, action: PlanAction) -> Result<JsonV
     // planned, exactly as before the window would draw a review.
     let session = open_trusted(options, &worktree)?;
     refuse_unfinished_operation(&session, "planning a write")?;
-    let action = checked_action(&session, action)?;
+    let mut message = None;
+    let action = checked_action(options, &worktree, &session, action, &mut message)?;
     let binding = plan::Binding {
         worktree: srcmgr_domain::NativePath::new(worktree.as_os_str().to_owned()).display_label(),
         fingerprint: trust_fingerprint(&worktree)?,
         state: hex(&crate::confirmation::state(&session, false)?),
         instance: instance(options)?,
+        // A commit is bound to its message by digest; the message itself is
+        // the draft, and the execution compares the two.
+        subject: message.as_deref().map_or_else(String::new, |text| hex(&Sha256::digest(text.as_bytes()))),
     };
     let record = Plan { id: crate::confirmation::ticket()?, created: plan::now(), binding, action };
-    open_profile_store(options)?.put_plan(&record.id, &plan::encode(&record)).map_err(|error| error.to_string())?;
+    let mut store = open_profile_store(options)?;
+    store.put_plan(&record.id, &plan::encode(&record)).map_err(|error| error.to_string())?;
+    // The message is the repository's draft, as it is for the window: PRD 13
+    // requires the exact submitted text to be durable before Git is launched,
+    // and a refused commit keeps it.
+    if let Some(message) = message {
+        store.put_draft(crate::BACKEND_GIT, &repository_key(&worktree)?, &message).map_err(|error| error.to_string())?;
+    }
     Ok(envelope(record.fields()))
 }
 
 /// The plan names paths the status knows and a branch name Git would accept,
-/// as the window's own jobs require. Nothing is written here: these are the
-/// reads the window does before it enables the button.
-fn checked_action(session: &Session, action: PlanAction) -> Result<Action, String> {
+/// as the window's own jobs require, and a commit only an index that could be
+/// committed. Nothing is written to the repository here: these are the reads
+/// the window does before it enables the button.
+fn checked_action(
+    options: &Options,
+    worktree: &std::path::Path,
+    session: &Session,
+    action: PlanAction,
+    message: &mut Option<String>,
+) -> Result<Action, String> {
     let paths_of = |paths: &[String], verb: &str| -> Result<Vec<String>, String> {
         let status = srcmgr_git::read_status(&session.installation, &session.identity, Generation(1))
             .map_err(|error| error.to_string())?;
@@ -91,6 +109,24 @@ fn checked_action(session: &Session, action: PlanAction) -> Result<Action, Strin
         PlanAction::SwitchBranch { name } => {
             checked_branch_name(session, &name)?;
             Ok(Action::SwitchBranch { name })
+        }
+        PlanAction::Commit { text } => {
+            if text.trim().is_empty() {
+                return Err("the commit message is empty".to_owned());
+            }
+            // The same three refusals the window's review has: a pending
+            // intent from an interrupted attempt, an unresolved conflict or
+            // an empty index.
+            let key = repository_key(worktree)?;
+            if open_profile_store(options)?.git_commit_intent(&key).map_err(|error| error.to_string())?.is_some() {
+                return Err("a previous commit attempt needs reconciliation; refresh the repository before planning another".to_owned());
+            }
+            let review = srcmgr_git::StagedReview::read(&session.installation, &session.identity).map_err(|error| error.to_string())?;
+            if let Some(reason) = &review.blocked {
+                return Err(reason.clone());
+            }
+            *message = Some(text);
+            Ok(Action::Commit { files: review.files.iter().map(|file| file.path.display_label()).collect() })
         }
     }
 }
@@ -159,11 +195,86 @@ pub(super) fn execute_plan(options: &Options, id: &OsString, confirm_destructive
         return Err(format!("plan {id} was already used; a plan is used once"));
     }
 
-    let outcome = observe(&session, &record);
+    let outcome = match &record.action {
+        Action::Commit { .. } => commit(options, &worktree, &session, &record),
+        _ => observe(&session, &record),
+    };
     let mut store = open_profile_store(options)?;
     store.put_job(&id, &job_body(plan::now(), &record.action.label(), outcome.state, &outcome.text))
         .map_err(|error| error.to_string())?;
     Ok(job_document(&id, outcome.state, &record.action.label(), &outcome.text))
+}
+
+/// A commit through a plan, which is the window's commit with the plan in
+/// place of the in-memory review: the message is the draft, the intent is
+/// journalled before Git runs, and the outcome is what the Git layer read
+/// back, not what this function infers.
+fn commit(options: &Options, worktree: &std::path::Path, session: &Session, record: &Plan) -> Outcome {
+    let key = match repository_key(worktree) {
+        Ok(key) => key,
+        Err(error) => return Outcome { state: UNKNOWN, text: format!("{error}; nothing was committed") },
+    };
+    let mut store = match open_profile_store(options) {
+        Ok(store) => store,
+        Err(error) => return Outcome { state: UNKNOWN, text: format!("{error}; nothing was committed") },
+    };
+    let message = match store.get_draft(crate::BACKEND_GIT, &key) {
+        Ok(Some(message)) => message,
+        Ok(None) => return Outcome { state: REFUSED, text: "the commit message is no longer in the draft; make a new plan".to_owned() },
+        Err(error) => return Outcome { state: UNKNOWN, text: format!("{error}; nothing was committed") },
+    };
+    // The plan was made for one message. A draft edited since is a different
+    // commit, and is refused as stale rather than committed by surprise.
+    if hex(&Sha256::digest(message.as_bytes())) != record.binding.subject {
+        return Outcome { state: REFUSED, text: "the commit message changed since the plan was made; make a new plan".to_owned() };
+    }
+    let review = match srcmgr_git::StagedReview::read(&session.installation, &session.identity) {
+        Ok(review) => review,
+        Err(error) => return Outcome { state: REFUSED, text: error.to_string() },
+    };
+    if let Some(reason) = &review.blocked {
+        return Outcome { state: REFUSED, text: format!("{reason}; the draft is kept") };
+    }
+    if let Err(error) = store.begin_git_commit(&key, &message, review.binding.head.as_deref()) {
+        return Outcome { state: UNKNOWN, text: format!("{error}; nothing was committed") };
+    }
+    let result = review.commit(&session.installation, &session.identity, &message);
+    drop(store);
+    match result {
+        Ok(srcmgr_git::ReviewedCommit::Observed { oid, warning }) => {
+            let cleanup = finish_commit(options, &key, warning.is_none());
+            let mut notes: Vec<String> = warning.into_iter().collect();
+            if let Err(error) = cleanup {
+                notes.push(format!("draft/attempt cleanup unavailable: {error}; the draft may remain"));
+            }
+            Outcome { state: OBSERVED, text: format!("commit {}", crate::short(&oid)) }
+                .with_notes(notes)
+        }
+        Ok(srcmgr_git::ReviewedCommit::Unknown(reason)) => {
+            // The intent stays: a restart must find it and reconcile, never
+            // assume (PRD 13).
+            Outcome { state: UNKNOWN, text: format!("{reason}; the attempt is recorded and the draft is kept") }
+        }
+        Err(error) => {
+            let cleanup = finish_commit(options, &key, false);
+            let mut text = format!("{error}; the draft is kept. Hooks may have changed the index or worktree; review again before retrying");
+            if let Err(cleanup_error) = cleanup {
+                text.push_str(&format!("; attempt reconciliation remains pending: {cleanup_error}"));
+            }
+            Outcome { state: REFUSED, text }
+        }
+    }
+}
+
+/// Closes the journalled intent after a known outcome, and clears the draft
+/// only when the commit was observed without a warning, as the window does.
+fn finish_commit(options: &Options, key: &str, clear_draft: bool) -> Result<(), String> {
+    let mut store = open_profile_store(options)?;
+    store.finish_git_commit(key).map_err(|error| error.to_string())?;
+    if clear_draft {
+        store.delete_draft(crate::BACKEND_GIT, key).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 pub(super) fn wait_job(options: &Options, id: &OsString, timeout: u64) -> Result<JsonValue, String> {
@@ -206,6 +317,17 @@ pub(super) fn jobs(options: &Options) -> Result<JsonValue, String> {
 struct Outcome {
     state: &'static str,
     text: String,
+}
+
+impl Outcome {
+    /// Appends notes that do not change the state: a warning about the commit
+    /// that was observed, or a cleanup that could not run.
+    fn with_notes(mut self, notes: Vec<String>) -> Self {
+        if !notes.is_empty() {
+            self.text = format!("{}; {}", self.text, notes.join("; "));
+        }
+        self
+    }
 }
 
 /// Runs the apply the window runs, then reads the repository to decide what
@@ -263,6 +385,9 @@ fn apply(session: &Session, action: &Action) -> Result<String, String> {
                 srcmgr_domain::HeadState::Detached { revision } => format!("HEAD detached at {}", crate::short(revision.token())),
             })
         }
+        // A commit is journalled and read back by `commit`, never by the
+        // state hash: its outcome has a type of its own in the Git layer.
+        Action::Commit { .. } => Err("a commit plan is executed by `commit`".to_owned()),
     }
 }
 

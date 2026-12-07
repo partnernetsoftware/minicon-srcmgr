@@ -1,9 +1,9 @@
 # 0.2.3 the control surface
 
-Status: `[-]` in progress. The observe verbs and the plan/execute/wait chain
-for `stage`, `unstage`, `create-branch` and `switch-branch` are built and
-verified. Not started: `commit` through a plan, the destructive class with a
-real destructive verb, and `cancel-job`. The workspace version is **0.2.2**.
+Status: `[-]` in progress. The observe verbs and the plan → execute → wait
+chain for `stage`, `unstage`, `create-branch`, `switch-branch` and `commit`
+are built and verified. Not started: the destructive class with a real
+destructive verb, and `cancel-job`. The workspace version is **0.2.2**.
 
 ## Why this version exists
 
@@ -123,7 +123,7 @@ take keys.
 |---|---|---|
 | K1 · observe | Each read verb emits one document with the schema string and the pinned field set | `[v]` `crates/srcmgr-cli/tests/control.rs` pins the field set of `version`, `capabilities`, `list-repositories` and `repo-snapshot`, shows an unfinished merge with its unmerged path, and proves with a marker-writing Git that `repo-snapshot` refuses an untrusted repository before Git runs |
 | K2 · plan | A plan lists exactly the effects its apply performs; nothing is written at plan time | `[v]` `crates/srcmgr-cli/tests/control.rs`: the plan document's field set is pinned (`schema, id, verb, worktree, trust_fingerprint, generation, effects, risk, created, expires`); HEAD, index and working file are byte-identical after `plan-action`; two plans for one request get different ids; a path the status does not know and a name Git refuses are refused at plan time |
-| K3 · execute | Stale, replayed and foreign-instance plans are refused without a write; a job records the observed outcome | `[v]` the same file, for `stage`, `create-branch` and `switch-branch`: `execute-plan` ends `observed` with the file staged, asserted with `git diff --cached`; a branch plan's outcome names the object id `git rev-parse` reports; a replayed id exits 1 and writes nothing; a plan made before a repository change is refused as stale, twice, and is not consumed; a plan under another profile is refused and intact under its own; revoked trust refuses before the plan is read; `wait-job` and `jobs` return the recorded state. `commit` is not planned yet, and `unknown` is reasoned, not exercised |
+| K3 · execute | Stale, replayed and foreign-instance plans are refused without a write; a job records the observed outcome | `[v]` the same file, for `stage`, `create-branch`, `switch-branch` and `commit`: `execute-plan` ends `observed` with the file staged, asserted with `git diff --cached`; a branch plan's outcome names the object id `git rev-parse` reports; a commit plan is journalled before Git runs, names the new commit, clears the draft and leaves no intent; a replayed id exits 1 and writes nothing; a plan made before a repository change is refused as stale, twice, and is not consumed; a commit whose draft was edited is launched, spent and `refused` with the draft kept; a plan under another profile is refused and intact under its own; revoked trust refuses before the plan is read; `wait-job` and `jobs` return the recorded state. `unknown` is reasoned, not exercised |
 | K4 · destructive | A destructive plan needs the setting and the flag; default refuses | `[-]` The gate is built and its refusals are pinned: `--confirm-destructive` on an ordinary plan is refused with the plan left intact; `control.destructive` is `unset` by default; `config set` accepts only `refuse` or `allow` and a misspelt value writes nothing. Not proven: a destructive plan needing both, because this build has no destructive verb. It is proven when the history moves of [0.2.4](plan-0.2.4.md) bring one |
 | K5 · gate | No `control` verb reaches repository Git on an untrusted repository | `[v]` Every `control` verb that touches a repository (`repo-snapshot`, `plan-action`, `execute-plan`) passes `open_trusted`; the marker-writing Git never runs for an untrusted repository in any of them |
 
@@ -226,3 +226,42 @@ The first round built S1; the record follows.
   [0.2.4](plan-0.2.4.md). `cancel-job` is refused by name. `unknown` is
   reasoned and not exercised: making a real Git fail after moving a ref is
   not something a fixture can do honestly.
+
+### 2026-12-07 · commit through a plan
+
+- **Built.** `control plan-action commit -m <message>`, executed by the same
+  `execute-plan`. The message is required at plan time because another
+  process runs the plan: there is no draft to fall back on. It becomes the
+  repository's draft, which is where the window keeps it and where PRD 13
+  requires the exact text to be before Git is launched.
+- **The plan binds the message by digest, not by text.** `Binding` gained a
+  `subject` field: a SHA-256 of the message for a commit, empty for every
+  other action. The plan record still holds no content. At execution the
+  draft's digest is compared with it; a draft edited since the plan is a
+  different commit and is refused, with the edited draft kept. The fixture
+  for this is a real sequence: the window lets the user keep typing.
+- **The window's commit, with the plan in place of the in-memory review.**
+  `StagedReview::read` and its three refusals at plan time; the pending
+  intent journalled with the draft before Git runs; `review.commit`, whose
+  `ReviewedCommit` already reads HEAD back and compares the tree and the
+  parents, decides the outcome; an observed commit clears the intent and the
+  draft, an unknown outcome leaves the intent, a refusal keeps the draft.
+- **The exit code says which layer answered.** The first draft of the
+  fixture asserted that a refused commit exits non-zero, and the run showed
+  the product doing the more useful thing: the plan was launched and spent,
+  so the verb exits zero and the document says `refused`. Non-zero is
+  reserved for a plan that could not be launched at all, which was not
+  consumed. A caller that reads only the exit code learns whether a write
+  was attempted, never whether it succeeded. PRD 13 now says so.
+- **Evidence.** `cargo test -p srcmgr-cli --test control`: 23 passed, four
+  new; `cargo test -p srcmgr-cli --bin minicon-srcmgr plan::`: 8 passed.
+  `cargo test --workspace` with the fixture Git: 45 suites, 503 passed, on
+  the second run. The first run had one failure,
+  `clone_m1::remote_changes_preview_first_and_apply_only_with_yes`, with
+  `the remote name is not valid`; that test exercises `remote add`, which
+  this round does not touch, and it passed alone and in the second full run.
+  It is the second intermittent failure of this kind in a week (the first
+  was a `status -1` launch failure), both under parallel suites and both on
+  a machine near its disk limit. Kept here as unexplained, not erased.
+- **Open.** Unchanged: the positive destructive case and `cancel-job`.
+  `unknown` is still reasoned.

@@ -39,12 +39,21 @@ impl Risk {
 /// One action the window already offers, spelled as `plan-action` takes it.
 /// The arguments are the ones the window's own job carries; none is a raw
 /// Git argument.
+///
+/// `Commit` carries no message. The message goes to the repository's draft,
+/// which is where the window keeps it and where PRD 13 requires the exact
+/// submitted text to be before Git is launched; a plan names what will
+/// happen and holds no content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Stage { paths: Vec<String> },
     Unstage { paths: Vec<String> },
     CreateBranch { name: String },
     SwitchBranch { name: String },
+    /// Commit the index. `files` are the paths the review found staged, so
+    /// the plan's effects can name them; they are not re-checked at execution,
+    /// where the index binding is.
+    Commit { files: Vec<String> },
 }
 
 impl Action {
@@ -54,11 +63,12 @@ impl Action {
             Action::Unstage { .. } => "unstage",
             Action::CreateBranch { .. } => "create-branch",
             Action::SwitchBranch { .. } => "switch-branch",
+            Action::Commit { .. } => "commit",
         }
     }
 
-    /// The risk class of this action under PRD 13: these four move the index
-    /// or a ref forward and lose nothing that history does not keep.
+    /// The risk class of this action under PRD 13: these move the index or
+    /// a ref forward and lose nothing that history does not keep.
     pub fn risk(&self) -> Risk {
         Risk::Ordinary
     }
@@ -68,6 +78,7 @@ impl Action {
         match self {
             Action::Stage { paths } | Action::Unstage { paths } => format!("{} {} path(s)", self.verb(), paths.len()),
             Action::CreateBranch { name } | Action::SwitchBranch { name } => format!("{} {name}", self.verb()),
+            Action::Commit { files } => format!("commit {} file(s)", files.len()),
         }
     }
 
@@ -79,6 +90,7 @@ impl Action {
             Action::Unstage { paths } => paths.iter().map(|path| effect("unstage", path)).collect(),
             Action::CreateBranch { name } => vec![effect("create-branch", name)],
             Action::SwitchBranch { name } => vec![effect("switch-branch", name)],
+            Action::Commit { files } => files.iter().map(|path| effect("commit", path)).collect(),
         }
     }
 }
@@ -89,13 +101,17 @@ fn effect(kind: &'static str, target: &str) -> JsonValue {
 
 /// What a plan is bound to. `state` is the `confirmation::state` hash of the
 /// repository at plan time; `instance` is the profile's identity, so a plan
-/// made under one profile is not found under another.
+/// made under one profile is not found under another; `subject` binds what
+/// the plan acts on that is not repository state, as a digest and never as
+/// content: for a commit, the message, which lives in the draft and which the
+/// execution compares by this digest so the commit made is the one planned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
     pub worktree: String,
     pub fingerprint: String,
     pub state: String,
     pub instance: String,
+    pub subject: String,
 }
 
 /// The stored plan. Encoded as tab-separated fields on one line, because the
@@ -160,6 +176,7 @@ pub fn encode(plan: &Plan) -> String {
         plan.binding.fingerprint.clone(),
         plan.binding.state.clone(),
         plan.binding.instance.clone(),
+        plan.binding.subject.clone(),
     ];
     match &plan.action {
         Action::Stage { paths } | Action::Unstage { paths } => {
@@ -174,6 +191,10 @@ pub fn encode(plan: &Plan) -> String {
             fields.push("switch-branch".to_owned());
             fields.push(name.clone());
         }
+        Action::Commit { files } => {
+            fields.push("commit".to_owned());
+            fields.extend(files.iter().cloned());
+        }
     }
     fields.join("\t")
 }
@@ -186,29 +207,33 @@ pub fn decode(id: &str, body: &str) -> Option<Plan> {
         return None;
     }
     let fields: Vec<&str> = body.split('\t').collect();
-    if fields.len() < 7 {
+    if fields.len() < 8 {
         return None;
     }
     let created = fields[0].parse::<u64>().ok()?;
-    let (worktree, fingerprint, state, instance) = (fields[1].to_owned(), fields[2].to_owned(), fields[3].to_owned(), fields[4].to_owned());
-    if !is_hex(&fingerprint, 64) || !is_hex(&state, 64) || !is_hex(&instance, 64) || id.len() != 32 || !is_hex(id, 32) {
+    let (worktree, fingerprint, state, instance, subject) =
+        (fields[1].to_owned(), fields[2].to_owned(), fields[3].to_owned(), fields[4].to_owned(), fields[5].to_owned());
+    // The subject is a digest or empty: an action with nothing to bind says
+    // so with an empty field rather than by omitting it.
+    if !is_hex(&fingerprint, 64) || !is_hex(&state, 64) || !is_hex(&instance, 64) || !(subject.is_empty() || is_hex(&subject, 64)) || id.len() != 32 || !is_hex(id, 32) {
         return None;
     }
-    let arguments = &fields[6..];
+    let arguments = &fields[7..];
     if arguments.iter().any(|argument| argument.is_empty()) || arguments.len() > 256 {
         return None;
     }
-    let action = match fields[5] {
+    let action = match fields[6] {
         "stage" if !arguments.is_empty() => Action::Stage { paths: arguments.iter().map(|p| (*p).to_owned()).collect() },
         "unstage" if !arguments.is_empty() => Action::Unstage { paths: arguments.iter().map(|p| (*p).to_owned()).collect() },
         "create-branch" if arguments.len() == 1 => Action::CreateBranch { name: arguments[0].to_owned() },
         "switch-branch" if arguments.len() == 1 => Action::SwitchBranch { name: arguments[0].to_owned() },
+        "commit" if !arguments.is_empty() => Action::Commit { files: arguments.iter().map(|p| (*p).to_owned()).collect() },
         _ => return None,
     };
     Some(Plan {
         id: id.to_owned(),
         created,
-        binding: Binding { worktree, fingerprint, state, instance },
+        binding: Binding { worktree, fingerprint, state, instance, subject },
         action,
     })
 }
@@ -242,9 +267,21 @@ mod tests {
                 fingerprint: "ab".repeat(32),
                 state: "cd".repeat(32),
                 instance: "ef".repeat(32),
+                subject: String::new(),
             },
             action: Action::Stage { paths: vec!["a.txt".into(), "src/b.rs".into()] },
         }
+    }
+
+    #[test]
+    fn a_subject_digest_round_trips_and_a_malformed_one_is_refused() {
+        let record = Plan { binding: Binding { subject: "12".repeat(32), ..plan().binding }, ..plan() };
+        let (id, body) = (record.id.clone(), encode(&record));
+        assert_eq!(decode(&id, &body), Some(record));
+        let without = body.replacen(&format!("\t{}", "12".repeat(32)), "", 1);
+        assert!(decode(&id, &without).is_none(), "a missing subject field shifts every field after it");
+        let not_hex = body.replacen(&"12".repeat(32), "not-a-digest", 1);
+        assert!(decode(&id, &not_hex).is_none(), "the subject is a digest or empty");
     }
 
     #[test]
@@ -261,10 +298,25 @@ mod tests {
             Action::Unstage { paths: vec!["x".into(), "y".into()] },
             Action::CreateBranch { name: "feature/z".into() },
             Action::SwitchBranch { name: "main".into() },
+            Action::Commit { files: vec!["a.txt".into(), "src/b.rs".into()] },
         ] {
             let original = Plan { action, ..plan() };
             assert_eq!(decode(&original.id, &encode(&original)), Some(original));
         }
+    }
+
+    #[test]
+    fn a_commit_plan_names_its_files_and_carries_no_message() {
+        let record = Plan { action: Action::Commit { files: vec!["a.txt".into()] }, ..plan() };
+        let encoded = encode(&record);
+        assert!(encoded.ends_with("\tcommit\ta.txt"), "{encoded}");
+        assert!(!encoded.contains("message"), "the message is in the draft, not the plan");
+        let text = String::from_utf8(minicon_core::json::to_vec(&JsonValue::Object(record.fields()))).expect("utf-8");
+        assert!(text.contains(r#""verb":"commit""#) && text.contains(r#""kind":"commit","target":"a.txt""#), "{text}");
+        assert_eq!(record.action.label(), "commit 1 file(s)");
+        // A commit with nothing staged is not a plan; the review refuses it
+        // first, and a record saying so is not one of ours.
+        assert!(decode(&record.id, &format!("{}\tcommit", encoded.rsplit_once("\tcommit").unwrap().0)).is_none());
     }
 
     #[test]
@@ -279,6 +331,7 @@ mod tests {
             ("unknown verb", good.replacen("\tstage\t", "\tforce-push\t", 1)),
             ("stage with no path", good.split('\t').take(6).collect::<Vec<_>>().join("\t") + "\tstage\t"),
             ("create-branch with two names", good.replacen("\tstage\ta.txt\tsrc/b.rs", "\tcreate-branch\ta\tb", 1)),
+            ("commit with no file", good.replacen("\tstage\ta.txt\tsrc/b.rs", "\tcommit", 1)),
         ] {
             assert!(decode(&id, &body).is_none(), "{label}");
         }
