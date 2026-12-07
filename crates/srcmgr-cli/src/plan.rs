@@ -60,6 +60,11 @@ pub enum Action {
     /// Delete a local tag. Destructive: a tag has no reflog, so the name's
     /// reachability is the only thing keeping a tag object alive.
     DeleteTag { name: String },
+    /// Move one commit with Git's sequencer. `source` is the full object id
+    /// the target resolved to at plan time; a stop on a conflict leaves an
+    /// operation in progress, which the job reports as `unknown`.
+    CherryPick { source: String },
+    Revert { source: String },
 }
 
 impl Action {
@@ -72,6 +77,8 @@ impl Action {
             Action::Commit { .. } => "commit",
             Action::CreateTag { .. } => "create-tag",
             Action::DeleteTag { .. } => "delete-tag",
+            Action::CherryPick { .. } => "cherry-pick",
+            Action::Revert { .. } => "revert",
         }
     }
 
@@ -93,6 +100,7 @@ impl Action {
             Action::CreateBranch { name } | Action::SwitchBranch { name } => format!("{} {name}", self.verb()),
             Action::Commit { files } => format!("commit {} file(s)", files.len()),
             Action::CreateTag { name, .. } | Action::DeleteTag { name } => format!("{} {name}", self.verb()),
+            Action::CherryPick { source } | Action::Revert { source } => format!("{} {}", self.verb(), source.get(..12.min(source.len())).unwrap_or(source)),
         }
     }
 
@@ -107,6 +115,8 @@ impl Action {
             Action::Commit { files } => files.iter().map(|path| effect("commit", path)).collect(),
             Action::CreateTag { name, annotated } => vec![effect(if *annotated { "create-annotated-tag" } else { "create-tag" }, name)],
             Action::DeleteTag { name } => vec![effect("delete-tag", name)],
+            Action::CherryPick { source } => vec![effect("cherry-pick", source)],
+            Action::Revert { source } => vec![effect("revert", source)],
         }
     }
 }
@@ -220,6 +230,14 @@ pub fn encode(plan: &Plan) -> String {
             fields.push("delete-tag".to_owned());
             fields.push(name.clone());
         }
+        Action::CherryPick { source } => {
+            fields.push("cherry-pick".to_owned());
+            fields.push(source.clone());
+        }
+        Action::Revert { source } => {
+            fields.push("revert".to_owned());
+            fields.push(source.clone());
+        }
     }
     fields.join("\t")
 }
@@ -261,6 +279,8 @@ pub fn decode(id: &str, body: &str) -> Option<Plan> {
             Action::CreateTag { annotated: arguments[0] == "a", name: arguments[1].to_owned() }
         }
         "delete-tag" if arguments.len() == 1 => Action::DeleteTag { name: arguments[0].to_owned() },
+        "cherry-pick" if matches!(arguments, [source] if is_hex(source, 40)) => Action::CherryPick { source: arguments[0].to_owned() },
+        "revert" if matches!(arguments, [source] if is_hex(source, 40)) => Action::Revert { source: arguments[0].to_owned() },
         _ => return None,
     };
     Some(Plan {
@@ -335,6 +355,8 @@ mod tests {
             Action::CreateTag { name: "v1".into(), annotated: false },
             Action::CreateTag { name: "v2".into(), annotated: true },
             Action::DeleteTag { name: "v0".into() },
+            Action::CherryPick { source: "12".repeat(20) },
+            Action::Revert { source: "ab".repeat(20) },
         ] {
             let original = Plan { action, ..plan() };
             assert_eq!(decode(&original.id, &encode(&original)), Some(original));

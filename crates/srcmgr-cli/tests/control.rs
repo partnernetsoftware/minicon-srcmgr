@@ -666,6 +666,100 @@ fn a_tag_plan_is_stale_when_the_tag_moved_under_it() {
     assert_eq!(String::from_utf8_lossy(&git(repo, &["rev-parse", "v1"]).stdout).trim(), blob, "the recreated tag is untouched");
 }
 
+/// A trusted repository on `main` with a `side` branch carrying one commit
+/// to pick, for the sequencer plans.
+fn with_side(name: &str) -> (Planned, String) {
+    let planned = trusted(name);
+    let repo = &planned.repo;
+    assert!(git(repo, &["stash", "-q"]).status.success(), "set the uncommitted change aside");
+    assert!(git(repo, &["checkout", "-q", "-b", "side"]).status.success());
+    fs::write(repo.join("b.txt"), "side\n").expect("write");
+    assert!(git(repo, &["add", "b.txt"]).status.success());
+    assert!(git(repo, &["commit", "-q", "-m", "side one"]).status.success());
+    let side = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert!(git(repo, &["checkout", "-q", "main"]).status.success());
+    (planned, side)
+}
+
+#[test]
+fn a_cherry_pick_plan_moves_head_and_is_read_back() {
+    let (planned, side) = with_side("plan-pick");
+    let repo = &planned.repo;
+    let before = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "cherry-pick", &side[..12]]));
+    // The plan records the full id, whatever abbreviation was given.
+    let again = String::from_utf8_lossy(&planned.at(&["control", "plan-action", "cherry-pick", &side[..12]]).stdout).to_string();
+    assert!(again.contains(&format!(r#""target": "{side}""#)), "the effect names the resolved commit: {again}");
+    assert_eq!(String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim(), before, "plan time writes nothing");
+
+    let output = planned.at(&["control", "execute-plan", &id]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(value_of(&text, "state") == Some("observed"), "{text}");
+    let after = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_ne!(after, before);
+    assert!(text.contains(&after[..12]) && text.contains("side one"), "{text}");
+    assert!(repo.join("b.txt").exists());
+
+    // Revert it through a plan, of the abbreviated id the history list shows.
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "revert", &after[..12]]));
+    let output = planned.at(&["control", "execute-plan", &id]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("observed"), "{text}");
+    // In the JSON document Git's quotes are escaped.
+    assert!(text.contains("Revert \\\"side one\\\""), "{text}");
+    assert!(!repo.join("b.txt").exists(), "the pick is undone; status: {}", String::from_utf8_lossy(&git(repo, &["status", "--short"]).stdout));
+}
+
+#[test]
+fn a_sequencer_plan_refuses_a_merge_and_an_unknown_revision_at_plan_time() {
+    let (planned, _side) = with_side("plan-pick-refused");
+    let repo = &planned.repo;
+    assert!(git(repo, &["merge", "-q", "--no-ff", "side", "-m", "merge side"]).status.success());
+    let merge = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    let output = planned.at(&["control", "plan-action", "cherry-pick", &merge]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("merge"), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = planned.at(&["control", "plan-action", "revert", "deadbeef"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not name a commit"), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn a_sequencer_plan_that_stops_on_a_conflict_is_unknown_not_refused() {
+    let (planned, _side) = with_side("plan-conflict");
+    let repo = &planned.repo;
+    // Two branches from one commit change the same line differently.
+    let fork = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    fs::write(repo.join("a.txt"), "from main\n").expect("write");
+    assert!(git(repo, &["commit", "-q", "-am", "main edits a"]).status.success());
+    let before = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert!(git(repo, &["checkout", "-q", "-b", "clash", &fork]).status.success());
+    fs::write(repo.join("a.txt"), "from clash\n").expect("write");
+    assert!(git(repo, &["commit", "-q", "-am", "clash edits a"]).status.success());
+    let clashing = String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert!(git(repo, &["checkout", "-q", "main"]).status.success());
+    let id = planned.plan_id(&planned.at(&["control", "plan-action", "cherry-pick", &clashing]));
+
+    let output = planned.at(&["control", "execute-plan", &id]);
+    // The plan launched and was spent; what Git did is the job's state.
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(value_of(&text, "state") == Some("unknown"), "{text}");
+    assert!(text.contains("stopped in the middle of a cherry-pick"), "{text}");
+    assert!(text.contains("window"), "the way on is named: {text}");
+    assert_eq!(String::from_utf8_lossy(&git(repo, &["rev-parse", "HEAD"]).stdout).trim(), before, "nothing was committed");
+    assert!(repo.join(".git/CHERRY_PICK_HEAD").exists(), "the operation is in progress");
+    // `wait-job` reads the same state, and `jobs` lists it.
+    let waited = planned.at(&["control", "wait-job", &id, "--timeout", "1"]);
+    assert!(value_of(&String::from_utf8_lossy(&waited.stdout), "state") == Some("unknown"));
+    // The plan is spent: a stop is a launch.
+    assert_eq!(planned.at(&["control", "execute-plan", &id]).status.code(), Some(1));
+    // While the operation is in progress no further write can be planned.
+    let blocked = planned.at(&["control", "plan-action", "cherry-pick", &_side]);
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("in the middle of"), "{}", String::from_utf8_lossy(&blocked.stderr));
+}
+
 #[test]
 fn confirm_destructive_is_refused_unless_the_profile_allows_it() {
     let planned = trusted("destructive");

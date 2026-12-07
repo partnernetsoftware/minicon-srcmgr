@@ -140,11 +140,11 @@ side once T1 has landed; `workspace.rs` key routing stays with one integrator.
 | Case | Required outcome | State |
 |---|---|---|
 | R1 · refs | Branch rename and tag create/delete are reviewed, ticketed and read back | `[-]` Tags: built and verified in `srcmgr-git` (`crates/srcmgr-git/tests/tags_fixture.rs`, 9), through the CLI in Git's spelling (`crates/srcmgr-cli/tests/tags_m1.rs`, 7) and through a plan (`control.rs`); every create and delete is read back with `git for-each-ref`. Branch rename was delivered with 0.2.2. Not built: the window's `T` tags panel and `r` rename key, whose review is the ticket the plan already is |
-| R2 · pick/revert | One commit is picked or reverted; conflicts name the paths | `[_]` |
+| R2 · pick/revert | One commit is picked or reverted; conflicts name the paths | `[-]` Built in the Git layer (`crates/srcmgr-git/tests/sequencer_fixture.rs`, 10), the CLI (`crates/srcmgr-cli/tests/sequencer_m1.rs`, 6) and the `control` plan: a pick makes a new commit with the source's subject and one parent, a revert makes `Revert "..."` and puts the file back, a merge is refused by name, a conflict stops with `CHERRY_PICK_HEAD` or `REVERT_HEAD` left, nothing committed and the paths named by `detect_operation`. Not built: the window's own pick and revert, which is where a stopped one is resolved |
 | R3 · reset | soft, mixed and hard all list the commits they make unreachable | `[_]` |
 | R4 · reset refusal | A hard reset over tracked changes refuses and writes nothing | `[_]` |
 | R5 · amend | Amend shows the old id, accepts staged content and refuses a stale index | `[_]` |
-| R6 · guard | Every move refuses while an operation or unmerged path is present | `[_]` |
+| R6 · guard | Every move refuses while an operation or unmerged path is present | `[-]` For the plans built so far (`stage`, `unstage`, the branches, `commit`, the tags, `cherry-pick`, `revert`): `plan-action` refuses while an operation is in progress, asserted in `control.rs` after a stopped pick. Reset and amend are not built |
 
 ## Selected verification and stopping
 
@@ -230,3 +230,47 @@ amended twice.
   522 passed, 0 failed. clippy clean.
 - **Open.** The window's `T` tags panel and `r` rename key; T1's branch
   side; cherry-pick, revert, reset and amend.
+
+### 2026-12-07 · cherry-pick and revert, one commit each
+
+- **Measured first.** On Git 2.47: a pick of one commit exits 0 with a new
+  commit, the same subject and a new id; `revert --no-edit` exits 0 with
+  `Revert "<subject>"`, and reverting a revert is written `Reapply "..."`;
+  either on a merge without `-m` exits 128; a pick that conflicts exits 1
+  with `UU` paths and `CHERRY_PICK_HEAD`; picking HEAD onto itself is a stop
+  too; and reverting a change that is not there prints "nothing to commit",
+  exits 1 and leaves **no marker**.
+- **Built.** `srcmgr-git::sequencer`: `cherry_pick` and `revert`, in the
+  shape the other mutations have, with the result read back. The outcome is
+  decided by the state after Git returns, never by its exit code: an
+  operation in progress is `SequencerStopped` with the operation named; a
+  moved HEAD is a commit made, whatever Git printed after it
+  (`SequencerMovedWithError` carries both); no move and no stop is
+  `SequencerStalled`, which is the "nothing to commit" case said in words.
+  A merge is refused before any job record, as Git refuses it, because this
+  build does not choose a mainline.
+- **A rule of mine that the measurement removed.** The first draft refused
+  any move whose target was HEAD, on the reasoning that there was nothing to
+  move. `git revert --no-edit HEAD` exits 0 and is an ordinary revert; the
+  rule was wrong and would have refused a legal command. Whether a commit
+  can be applied is Git's to say. The adapter reports what Git did.
+- **A fixture that was not a conflict.** The first conflict fixture cut the
+  clashing branch *after* the first change, so that change was the common
+  ancestor and the pick applied cleanly. The test passed against the wrong
+  premise until it read `MoveReport { after: Some(..) }` and failed on its
+  own assertion. A conflict needs two changes to one line from one commit.
+- **Through a plan.** The plan records the full object id resolved at plan
+  time, so the commit executed is the commit planned. A stop is `unknown`,
+  not `refused`: the plan was launched and spent, nothing was committed, an
+  operation is in progress, and the outcome names the window's conflict
+  centre as the way on. No further write can be planned until it is
+  resolved.
+- **The command line names the window.** `cherry-pick --continue` and
+  friends finish an operation in progress, which the product does in the
+  window; they are refused by name with the window named. A stop's message
+  says the same and gives the exact command to open it.
+- **Evidence.** `cargo test -p srcmgr-git --test sequencer_fixture`: 10
+  passed; `cargo test -p srcmgr-cli --test sequencer_m1`: 6 passed;
+  `--test control`: 29 passed, three new. `cargo test --workspace` with the
+  fixture Git: 49 suites, 541 passed, 0 failed. clippy clean.
+- **Open.** The window's pick and revert; reset and amend; the tags panel.

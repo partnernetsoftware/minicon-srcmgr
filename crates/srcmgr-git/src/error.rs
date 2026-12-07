@@ -99,6 +99,17 @@ pub enum GitError {
     TagIdentity,
     /// The deletion reported success but the ref is still there.
     TagStillPresent,
+    /// The commit to pick or revert cannot be taken as given: a merge
+    /// without a mainline, not a commit, or HEAD itself.
+    SequencerTarget(&'static str),
+    /// Git stopped in the middle of a cherry-pick or revert; the operation
+    /// is unfinished and its conflicts are named by `detect_operation`.
+    SequencerStopped(String),
+    /// Git returned without a commit and without stopping on anything.
+    SequencerStalled(String),
+    /// A commit was made and Git still reported an error after it. The
+    /// commit is the fact and is named; the error is carried beside it.
+    SequencerMovedWithError { commit: String, subject: String, detail: String },
 }
 
 impl fmt::Display for GitError {
@@ -145,6 +156,10 @@ impl fmt::Display for GitError {
             }
             Self::InvalidName => formatter.write_str("the branch name is not valid"),
             Self::InvalidTagName => formatter.write_str("the tag name is not valid"),
+            Self::SequencerTarget(reason) => formatter.write_str(reason),
+            Self::SequencerStopped(operation) => write!(formatter, "Git stopped in the middle of a {operation}; resolve the conflicts, then continue or abort"),
+            Self::SequencerStalled(reason) => formatter.write_str(reason),
+            Self::SequencerMovedWithError { commit, subject, detail } => write!(formatter, "a commit was made ({commit}, \"{subject}\") but Git then reported: {detail}; inspect it"),
             Self::TagExists => formatter.write_str("a tag with that name already exists"),
             Self::TagNotFound => formatter.write_str("no local tag with that name"),
             Self::TagIdentity => formatter.write_str("an annotated tag needs a committer identity; set user.name and user.email"),

@@ -21,6 +21,7 @@ mod index_summary;
 mod conflicts;
 mod journal;
 mod tags;
+mod sequencer;
 mod integrate;
 mod checkout;
 mod clone;
@@ -57,6 +58,7 @@ pub use operation_state::{Operation, OperationState, detect as detect_operation}
 pub use repository::{reference_target, retain_recovery_ref};
 pub use repository::ReviewedDiff;
 pub use tags::{TagDeletion, TagReport, TagSummary, create_tag, delete_tag, list_tags};
+pub use sequencer::{Move, MoveReport, cherry_pick, resolve_commit, revert};
 pub use repository::{
     BranchSummary, CommitSummary, RenameReport, RepositoryIdentity, apply_hunk, apply_lines, checkout_detached, commit,
     commit_detail, create_branch, delete_branch, diff, discard_file, discard_hunk, hunks, ignore_match, local_branches,

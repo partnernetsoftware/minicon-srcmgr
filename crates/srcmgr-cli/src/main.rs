@@ -100,6 +100,8 @@ fn run(arguments: Vec<OsString>) -> Result<(), Refusal> {
         Command::Diff { staged, path } => diff_command(&options, &path, staged)?,
         Command::Branch { action } => branch_command(&options, action)?,
         Command::Tag { action } => tag_command(&options, action)?,
+        Command::CherryPick { target } => sequencer_command(&options, srcmgr_git::Move::Pick, &target)?,
+        Command::Revert { target } => sequencer_command(&options, srcmgr_git::Move::Revert, &target)?,
         Command::Remote { action } => remote_command(&options, action)?,
         Command::Fetch { remote, json } => fetch_command(&options, &remote, json)?,
         Command::Clone { url, directory, branch, depth } => clone_command(&options, &url, directory, branch, depth)?,
@@ -140,6 +142,36 @@ fn gui(options: &Options, control: bool) -> Result<(), String> {
 /// `tag [--list] | tag <name> [<commit>] | tag -a <name> -m <message> [<commit>] | tag -d <name>`.
 /// The list is one name per line, as `git tag` prints it; a create or delete
 /// reports the object the name pointed at, read back from Git.
+/// `cherry-pick <commit>` and `revert [--no-edit] <commit>`: one commit moved
+/// by Git's sequencer, the result read back. A conflict is a stop, not a
+/// failure of the command: the operation is left for the window's conflict
+/// centre, and the message says so.
+fn sequencer_command(options: &Options, move_: srcmgr_git::Move, target: &str) -> Result<(), String> {
+    let worktree = worktree_argument(options)?;
+    let session = open_trusted(options, &worktree)?;
+    let result = match move_ {
+        srcmgr_git::Move::Pick => srcmgr_git::cherry_pick(&session.installation, &session.identity, target),
+        srcmgr_git::Move::Revert => srcmgr_git::revert(&session.installation, &session.identity, target),
+    };
+    match result {
+        Ok(report) => {
+            // Read back: the new commit, its subject, and the source.
+            let after = report.after.as_deref().map_or("none", short);
+            println!("{} {} as {}: {}", move_.name(), short(&report.source), after, report.subject.as_deref().unwrap_or(""));
+            Ok(())
+        }
+        // A stop leaves an operation in progress. The command line has no
+        // way to continue or abort it; the window does, so the message says
+        // where, and names the repository the way the user would open it.
+        Err(srcmgr_git::GitError::SequencerStopped(operation)) => Err(format!(
+            "{} stopped in the middle of a {operation}; resolve the conflicts in the window, then continue or abort there: minicon-srcmgr -C {} gui",
+            move_.name(),
+            display_path(&session.identity.worktree_root)
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn tag_command(options: &Options, action: TagAction) -> Result<(), String> {
     let worktree = worktree_argument(options)?;
     let session = open_trusted(options, &worktree)?;

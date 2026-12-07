@@ -192,6 +192,18 @@ fn checked_action(
                 .map_err(|_| format!("no local tag named {name}"))?;
             Ok(Checked { action: Action::DeleteTag { name }, subject: target, draft: None, tag_message: None })
         }
+        // Everything the Git layer would refuse, asked now and read-only: the
+        // target resolves to a commit and is not a merge. The plan records the
+        // full id, so what is executed is exactly what was planned and not
+        // whatever an abbreviation resolves to later.
+        PlanAction::CherryPick { target } => {
+            let source = srcmgr_git::resolve_commit(&session.installation, &session.identity, &target).map_err(|error| error.to_string())?;
+            Ok(Checked { action: Action::CherryPick { source }, subject: String::new(), draft: None, tag_message: None })
+        }
+        PlanAction::Revert { target } => {
+            let source = srcmgr_git::resolve_commit(&session.installation, &session.identity, &target).map_err(|error| error.to_string())?;
+            Ok(Checked { action: Action::Revert { source }, subject: String::new(), draft: None, tag_message: None })
+        }
     }
 }
 
@@ -264,6 +276,7 @@ pub(super) fn execute_plan(options: &Options, id: &OsString, confirm_destructive
     let outcome = match &record.action {
         Action::Commit { .. } => commit(options, &worktree, &session, &record),
         Action::CreateTag { .. } | Action::DeleteTag { .. } => tag(options, &session, &record),
+        Action::CherryPick { .. } | Action::Revert { .. } => sequenced(&session, &record),
         _ => observe(&session, &record),
     };
     let mut store = open_profile_store(options)?;
@@ -454,10 +467,48 @@ fn apply(session: &Session, action: &Action) -> Result<String, String> {
         }
         // A commit is journalled and read back by `commit`, never by the
         // state hash: its outcome has a type of its own in the Git layer.
-        // A tag is read back by `tag`: the state hash does not cover tags.
-        Action::Commit { .. } | Action::CreateTag { .. } | Action::DeleteTag { .. } => {
+        // A tag is read back by `tag`, and a sequencer move by `sequenced`:
+        // their outcomes are typed where they happen.
+        Action::Commit { .. } | Action::CreateTag { .. } | Action::DeleteTag { .. } | Action::CherryPick { .. } | Action::Revert { .. } => {
             Err("this plan is executed by its own function".to_owned())
         }
+    }
+}
+
+/// A cherry-pick or revert through a plan. The Git layer has already read
+/// the result back and typed it; this maps each type to a job state.
+///
+/// A stop on a conflict is `unknown`, not `refused`: Git refused nothing, it
+/// stopped in an operation that is now in progress, and no caller may read
+/// the job as either done or safely retryable. The outcome names the
+/// operation so the caller knows the window's conflict centre is the way on.
+fn sequenced(session: &Session, record: &Plan) -> Outcome {
+    let git = &session.installation;
+    let repo = &session.identity;
+    let result = match &record.action {
+        Action::CherryPick { source } => srcmgr_git::cherry_pick(git, repo, source),
+        Action::Revert { source } => srcmgr_git::revert(git, repo, source),
+        _ => return Outcome { state: UNKNOWN, text: "not a sequencer plan; nothing was written".to_owned() },
+    };
+    let verb = record.action.verb();
+    match result {
+        Ok(report) => match report.after {
+            Some(after) => Outcome {
+                state: OBSERVED,
+                text: format!("{verb} {} as {}: {}", crate::short(&report.source), crate::short(&after), report.subject.as_deref().unwrap_or("")),
+            },
+            None => Outcome { state: UNKNOWN, text: format!("{verb} of {}: Git left no resulting commit; inspect the branch", crate::short(&report.source)) },
+        },
+        Err(GitError::SequencerStopped(operation)) => Outcome {
+            state: UNKNOWN,
+            text: format!("{verb}: Git stopped in the middle of a {operation}; resolve it in the window, then continue or abort. Nothing was committed"),
+        },
+        Err(GitError::SequencerMovedWithError { commit, subject, detail }) => Outcome {
+            state: OBSERVED,
+            text: format!("{verb} made {} (\"{subject}\") and Git then reported: {detail}; inspect it", crate::short(&commit)),
+        },
+        Err(GitError::SequencerStalled(reason)) => Outcome { state: REFUSED, text: format!("{verb}: {reason}") },
+        Err(error) => Outcome { state: REFUSED, text: format!("{verb}: {error}") },
     }
 }
 

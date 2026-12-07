@@ -49,6 +49,10 @@ pub enum Command {
     Unstage { paths: Vec<OsString> },
     /// `commit [-m <message>]`
     Commit { message: Option<OsString> },
+    /// `cherry-pick <commit>`: one commit onto the current branch.
+    CherryPick { target: String },
+    /// `revert [--no-edit] <commit>`: one commit undone by a new commit.
+    Revert { target: String },
     /// `draft save -m <message> | show | clear`
     Draft { action: DraftAction, message: Option<OsString> },
     /// `gui [--control]`: open the window; `--control` lets it answer
@@ -86,6 +90,13 @@ pub enum Command {
     Version,
 }
 
+/// Whether a word is an option rather than an operand. A commit is never
+/// spelled with a leading dash, so in a verb that takes one commit, a word
+/// that starts with one is an option the verb does not have.
+fn starts_with_option(word: &OsStr) -> bool {
+    word.to_str().is_some_and(|word| word.starts_with('-') && word != "-")
+}
+
 /// The `control` verbs this build answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlVerb {
@@ -120,6 +131,9 @@ pub enum PlanAction {
     CreateTag { name: String, message: Option<String> },
     /// Delete a local tag. Destructive under PRD 13.
     DeleteTag { name: String },
+    /// Move one commit with Git's sequencer onto the current branch.
+    CherryPick { target: String },
+    Revert { target: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,6 +264,22 @@ where
         "stage" => Command::Stage { paths: operands(rest, "stage <path>...")? },
         "unstage" => Command::Unstage { paths: operands(rest, "unstage <path>...")? },
         "commit" => commit(rest)?,
+        "cherry-pick" => match rest {
+            [target] if !starts_with_option(target) => Command::CherryPick { target: text(target, "cherry-pick <commit>")? },
+            // `--continue`, `--abort` and `--skip` finish an operation that is
+            // in progress; the product does that in its window. `-x`, `-n`,
+            // `--ff` and `-m` are not offered. Named, so they are not taken
+            // for a commit.
+            _ => return Err(Usage("cherry-pick <commit>; one commit. To continue or abort a stopped pick, resolve it in the window: minicon-srcmgr -C <path> gui".into())),
+        },
+        "revert" => match rest {
+            // `git revert` opens an editor unless told not to; the product
+            // has none and always writes Git's own `Revert "..."` message,
+            // so `--no-edit` is accepted and changes nothing.
+            [target] if !starts_with_option(target) => Command::Revert { target: text(target, "revert <commit>")? },
+            [flag, target] if flag == "--no-edit" => Command::Revert { target: text(target, "revert <commit>")? },
+            _ => return Err(Usage("revert [--no-edit] <commit>".into())),
+        },
         "draft" => draft(rest)?,
         "gui" => match rest {
             [] => Command::Gui { control: false },
@@ -695,7 +725,7 @@ const REPLACED_HISTORY: &str = "'history' was removed; use 'log'. Example: minic
 const REPLACED_SETTING: &str = "'setting' was removed; use 'config'. Example: minicon-srcmgr config get history.limit";
 const REPLACED_IGNORE: &str = "'ignore' was removed; use 'check-ignore'. Example: minicon-srcmgr check-ignore -C <path> -- <path>";
 const CONTROL_USAGE: &str = "control version | capabilities | list-repositories | repo-snapshot | jobs | ui-snapshot | plan-action <verb> [--] <args> | execute-plan <id> [--confirm-destructive] | wait-job <id> [--timeout <s>] | cancel-job";
-const PLAN_USAGE: &str = "plan-action stage|unstage [--] <path>... | plan-action create-branch|switch-branch <name> | plan-action commit -m <message> | plan-action create-tag [-m <message>] <name> | plan-action delete-tag <name>";
+const PLAN_USAGE: &str = "plan-action stage|unstage [--] <path>... | plan-action create-branch|switch-branch <name> | plan-action commit -m <message> | plan-action create-tag [-m <message>] <name> | plan-action delete-tag <name> | plan-action cherry-pick|revert <commit>";
 const EXECUTE_USAGE: &str = "execute-plan <id> [--confirm-destructive]";
 const WAIT_USAGE: &str = "wait-job <id> [--timeout <seconds>]";
 
@@ -842,6 +872,11 @@ fn plan_action(words: &[OsString]) -> Result<PlanAction, Usage> {
         "delete-tag" => match names()?.as_slice() {
             [name] => Ok(PlanAction::DeleteTag { name: name.clone() }),
             _ => Err(Usage(format!("plan-action delete-tag <name>. {PLAN_USAGE}"))),
+        },
+        "cherry-pick" | "revert" => match names()?.as_slice() {
+            [target] if verb == "cherry-pick" => Ok(PlanAction::CherryPick { target: target.clone() }),
+            [target] => Ok(PlanAction::Revert { target: target.clone() }),
+            _ => Err(Usage(format!("plan-action {verb} <commit>. {PLAN_USAGE}"))),
         },
         "merge" | "rebase" | "checkout" => Err(Usage(format!(
             "plan-action {verb} is not in this build; it arrives with the history-move half. {PLAN_USAGE}"
